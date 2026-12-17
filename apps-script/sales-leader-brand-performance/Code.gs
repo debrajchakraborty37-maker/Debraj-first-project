@@ -569,8 +569,9 @@ function loadContext_(withFreq) {
  * Lead Frequency (from the Daily Brand-Wise TAT Source Sheet > Source Data).
  * A lead is identified by the phone number in 'Unique lead ID' (the part before the _; last 10 digits), or an e-mail if the column holds one.
  * The brands of a lead = the different report brands that phone number appears under in the whole Source Data tab.
- * For each period (MTD = 1st to the report date, FTD = the report date) every row whose lead sits under 2 or more brands is counted against its
- * Leader x Brand x Lead Source. Returns { ok, MTD: {'leader|brand': {source: n}}, FTD: {...} }; ok = false (with a note) if the sheet or column is missing.
+ * For each period (MTD = 1st to the report date, FTD = the report date) every unique lead that sits under 2 or more brands is counted once against its
+ * Leader x Brand x Lead Source. Returns { ok, MTD: {'leader|brand': {source: n}}, FTD: {...}, analysis }; ok = false (with a note) if the sheet or column is missing.
+ * analysis = raw counts for the Lead Frequency Dashboard tab and the e-mail (brands, leaders, leader x brand, frequency bands, days), with lead Quality from the TAT sheet Status column.
  */
 function leadFreqFromTat_(ctx) {
   try {
