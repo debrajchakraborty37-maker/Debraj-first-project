@@ -31,7 +31,7 @@
  *
  * "Performance > Send Email": sends ONE e-mail (to CFG.EMAIL_TO): month-end lead projection as the headline, an "Actions needed" block
  *   (action, owner, by when), brand-wise table (lead target, CPL actual vs target, cost per CRM lead, spend), sales leader-wise lead gaps
- *   (leads only) and the top 5 leader x brand lead gaps. Brands over budget are split into: Pause (target met), Cost efficiency (over
+ *   (leads only), the top 5 leader x brand lead gaps and a Lead Frequency table (the same phone number coming for different brands, brand-wise). Brands over budget are split into: Pause (target met), Cost efficiency (over
  *   budget and short on leads), and low leads under budget (fix tracking / sync, creative or conversion; never "spend more" unless the
  *   budget left can close the gap). CPL = Meta spend / Meta leads (as in the Master); cost per CRM lead = Meta spend / CRM Facebook leads.
  *
@@ -208,7 +208,7 @@ function brandView_(R) {
  * sales leader-wise tables (leads only) and the biggest lead gaps by leader x brand.
  */
 function sendImprovementEmail() {
-  const ctx = loadContext_();
+  const ctx = loadContext_(true);
   const mtd = computePeriod_(ctx, PERIODS.MTD);
   const ym = ctx.fmt(ctx.reportDate, 'yyyy-MM');
   const dim = new Date(Date.UTC(+ym.substr(0, 4), +ym.substr(5, 2), 0)).getUTCDate();      // days in the report month
@@ -216,6 +216,7 @@ function sendImprovementEmail() {
   const rep = improvementReport_(mtd, {
     from: ctx.fmt(ctx.reportDate, "'1' MMM"), to: ctx.fmt(ctx.reportDate, 'd MMM yyyy'),
     days: ctx.days, dim: dim, divisor: ctx.divisor,
+    freq: ctx.leadFreq.ok ? ctx.leadFreq.analysis : null, freqNote: ctx.leadFreq.ok ? '' : (ctx.leadFreq.note || 'no lead id found'),
     duePause: due(CFG.DUE_PAUSE_DAYS), dueFix: due(CFG.DUE_FIX_DAYS)
   });
   MailApp.sendEmail({ to: CFG.EMAIL_TO, subject: rep.subject, body: rep.text, htmlBody: rep.html, name: CFG.EMAIL_NAME });
@@ -415,9 +416,41 @@ function improvementReport_(mtd, info) {
     : '<p style="margin:0;font-size:13px">No leader x brand row is short of its lead target.</p>') +
     (metP.length ? '<p style="margin:6px 0 0;font-size:12px;color:#2e7d32">Met requirement (' + metP.length + '): ' + cap(metP, 8) + '.</p>' : '');
 
+  // ---- Lead Frequency analysis: how many times the same phone number (unique lead) came for different brands (MTD)
+  const fq = info.freq;
+  const fqRows = fq ? Object.keys(fq.brands).map(k => fq.brands[k]).filter(a => a.uniq > 0).map(a => {
+    const top = Object.keys(a.pairs).map(o => a.pairs[o]).sort((x, y) => y.n - x.n || x.name.localeCompare(y.name)).slice(0, 3);
+    return Object.assign({}, a, { pct: a.multi * 100 / a.uniq, avg: a.sumN / a.uniq, top: top });
+  }).sort((a, b) => b.multi - a.multi || b.pct - a.pct || a.name.localeCompare(b.name)) : [];
+  const pairBest = {};
+  fqRows.forEach(a => Object.keys(a.pairs).forEach(o => {
+    const k = [norm_(a.name), o].sort().join('|'), n = a.pairs[o].n;
+    if (!pairBest[k] || n > pairBest[k].n) pairBest[k] = { a: a.name, b: a.pairs[o].name, n: n };
+  }));
+  const topPairs = Object.keys(pairBest).map(k => pairBest[k]).sort((x, y) => y.n - x.n).slice(0, 5);
+  const fqAll = fq && fq.uniq > 0 ? fq.multi * 100 / fq.uniq : 0;
+  const histTxt = fq ? Object.keys(fq.hist).map(Number).filter(n => n > 1).sort((a, b) => a - b).map(n => inr_(fq.hist[n]) + ' came for ' + n + ' brands').join(', ') : '';
+  const fqSummary = fq
+    ? 'Unique phone numbers (MTD): <b>' + inr_(fq.uniq) + '</b>. Came for one brand only: ' + inr_(fq.uniq - fq.multi) + '. Came for 2 or more brands: <b>' + inr_(fq.multi) + ' (' + p1_(fqAll) + '%)</b>' +
+      (histTxt ? ' (' + histTxt + ')' : '') + '.' + (topPairs.length ? ' Most common brand pairs: ' + topPairs.map(p => esc_(p.a) + ' + ' + esc_(p.b) + ' (' + inr_(p.n) + ')').join(', ') + '.' : '')
+    : 'Lead Frequency analysis is not available: ' + esc_(info.freqNote || 'no lead id found') + '.';
+  const freqTable = h3('4. Lead Frequency: the same phone number coming for different brands (MTD)') +
+    '<p style="margin:0 0 6px;font-size:12px;color:#37474f">' + fqSummary + '</p>' + (fqRows.length
+    ? '<table style="border-collapse:collapse;width:100%;max-width:860px"><tr><th ' + thL + '>Brand</th><th ' + th + '>Unique leads</th><th ' + th + '>One brand only</th><th ' + th + '>2 brands</th>' +
+      '<th ' + th + '>3 brands</th><th ' + th + '>4+ brands</th><th ' + th + '>Repeat leads</th><th ' + th + '>Repeat %</th><th ' + th + '>Avg brands / lead</th><th ' + thL + '>Also came for (top 3)</th></tr>' +
+      fqRows.slice(0, MAX).map(a => '<tr>' + td(esc_(a.name), false, true) + td(inr_(a.uniq)) + td(inr_(a.n1)) + td(inr_(a.n2)) + td(inr_(a.n3)) + td(inr_(a.n4)) +
+        td(inr_(a.multi), a.pct > fqAll) + td(p1_(a.pct) + '%', a.pct > fqAll) + td(a.avg.toFixed(2)) +
+        td(a.top.length ? a.top.map(p => esc_(p.name) + ' (' + inr_(p.n) + ')').join(', ') : '-', false, true) + '</tr>').join('') + '</table>' +
+      more(fqRows.length - MAX, 'brands') +
+      '<p style="margin:4px 0 0;font-size:11px;color:#777">Lead Frequency = number of different brands a unique phone number (last 10 digits of the TAT Source Sheet lead id) came for. A repeat lead is counted under each of its brands, so brand rows add up to more than the unique total. Red = repeat % above the overall ' + p1_(fqAll) + '%. Leads with no phone number in the TAT sheet are not counted.</p>'
+    : '') ;
+  const freqText = '\n\n4. Lead Frequency (same phone number for different brands, MTD)\n ' + strip(fqSummary) +
+    (fqRows.length ? '\n' + fqRows.slice(0, MAX).map(a => ' - ' + a.name + ': ' + inr_(a.uniq) + ' unique leads, ' + inr_(a.multi) + ' repeat (' + p1_(a.pct) + '%), 2 brands ' + inr_(a.n2) + ', 3 brands ' + inr_(a.n3) +
+      ', 4+ brands ' + inr_(a.n4) + ', avg ' + a.avg.toFixed(2) + ' brands/lead' + (a.top.length ? '; also came for ' + a.top.map(p => p.name + ' (' + inr_(p.n) + ')').join(', ') : '')).join('\n') : '');
+
   const html =
     '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#222;line-height:1.5;max-width:880px">' +
-    '<p>Dear Team,</p><p>Here is where the month lands and what needs to be done.</p>' + box + actHtml + brandTable + leaderTable + pairTable +
+    '<p>Dear Team,</p><p>Here is where the month lands and what needs to be done.</p>' + box + actHtml + brandTable + leaderTable + pairTable + freqTable +
     '<p style="font-size:11px;color:#777;margin:14px 0 0">How to read: Pause = over the MTD budget with the lead target already met. Cost efficiency = over the MTD budget and short on leads. ' +
     'Fix conversion, tracking, creative = short on leads and CPL above target (or the budget left cannot close the gap). Budget can close the gap = CPL within target and the budget left buys the missing leads. Ad account not linked = CRM leads but no Meta spend or leads linked to the brand (check the mapping). ' +
     'Month figures = MTD scaled to the days in the month; target CPL = monthly budget / monthly lead target; CPL = Meta spend / Meta leads (as in the Master; Meta counts all lead sources); cost per CRM lead = Meta spend / CRM (Facebook) leads. ' +
@@ -433,7 +466,7 @@ function improvementReport_(mtd, info) {
     '\n\n1. Brand-wise\n' + (fb.length ? fb.slice(0, MAX).map(a => ' - ' + a.name + ': ' + caseLabel(a) + ' | leads ' + inr_(a.crm) + ' of ' + inr_(a.target) + ', spent ' + lakh_(a.spend) +
       ' of ' + lakh_(a.budget) + ', CPL ' + (a.cpl ? rs(a.cpl) : '-') + ' / ' + (a.tcpl ? rs(a.tcpl) : '-') + ', cost per CRM lead ' + (a.cplCrm ? rs(a.cplCrm) : '-')).join('\n') : ' - Nothing flagged') +
     '\n\n2. Sales Leader-wise (leads only)\n' + (shortL.length ? shortL.slice(0, MAX).map(tline).join('\n') : ' - None short') + (metL.length ? '\n Met requirement: ' + cap(metL, 12) : '') +
-    '\n\n3. Sales Leader x Brand: top lead gaps\n' + (shortP.length ? shortP.slice(0, 5).map(tline).join('\n') : ' - None short') + (metP.length ? '\n Met requirement (' + metP.length + '): ' + cap(metP, 8) : '') +
+    '\n\n3. Sales Leader x Brand: top lead gaps\n' + (shortP.length ? shortP.slice(0, 5).map(tline).join('\n') : ' - None short') + (metP.length ? '\n Met requirement (' + metP.length + '): ' + cap(metP, 8) : '') + freqText +
     '\n\nBest Regards,\nCRM Team';
 
   const summary = nP + ' to pause, ' + nE + ' cost-efficiency, ' + nL + ' low-leads brand(s)';
@@ -554,7 +587,7 @@ function leadFreqFromTat_(ctx) {
       if (!k) continue;
       const brand = mtmBrand_(set, cBrand[i][0]);
       if (brand === 'Unattributed' || ctx.hidden.has(norm_(brand))) continue;
-      (brandsOf[k] = brandsOf[k] || {})[norm_(brand)] = true;
+      (brandsOf[k] = brandsOf[k] || {})[norm_(brand)] = brand;
       const cd = cCreated[i][0];
       if (!(cd instanceof Date)) continue;
       const w = wall(cd);
@@ -572,6 +605,24 @@ function leadFreqFromTat_(ctx) {
       if (!seenM[u]) { seenM[u] = true; add(out.MTD, r); }
       if (r.w >= set.hiWall - MTM_DAY && !seenF[u]) { seenF[u] = true; add(out.FTD, r); }
     });
+    // ---- analysis for the e-mail: brand-wise Lead Frequency (MTD, unique phone numbers). Frequency of a lead = number of different brands it came for.
+    const an = { brands: {}, uniq: 0, multi: 0, hist: {} };
+    const seenB = {}, seenK = {};
+    rows.forEach(r => {
+      const bk = norm_(r.brand), u = r.k + '|' + bk;
+      if (seenB[u]) return;
+      seenB[u] = true;
+      const names = brandsOf[r.k], nb = Object.keys(names).length;
+      const a = an.brands[bk] || (an.brands[bk] = { name: r.brand, uniq: 0, n1: 0, n2: 0, n3: 0, n4: 0, multi: 0, sumN: 0, pairs: {} });
+      a.uniq++; a.sumN += nb;
+      if (nb === 1) a.n1++; else if (nb === 2) a.n2++; else if (nb === 3) a.n3++; else a.n4++;
+      if (nb > 1) {
+        a.multi++;
+        Object.keys(names).forEach(o => { if (o !== bk) { const p = a.pairs[o] || (a.pairs[o] = { name: names[o], n: 0 }); p.n++; } });
+      }
+      if (!seenK[r.k]) { seenK[r.k] = true; an.uniq++; if (nb > 1) an.multi++; an.hist[nb] = (an.hist[nb] || 0) + 1; }
+    });
+    out.analysis = an;
     return out;
   } catch (e) {
     return { ok: false, note: String(e && e.message || e) };
