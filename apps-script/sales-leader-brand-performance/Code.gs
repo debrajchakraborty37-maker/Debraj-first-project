@@ -5,6 +5,7 @@
  *   Master Dashboard  : one-page view for management (KPI tiles, insights, charts, leader and brand tables, checks)
  *   Leader Performance: MTD (month to date) - one row per Leader x Brand (x Lead Source counted in the CRM column). Formerly named "Performance".
  *   FTD Performance   : the same layout for the report day only (FTD = "for the day", normally yesterday)
+ *   Lead Frequency Dashboard: brand-wise and sales leader-wise Lead Frequency (the same phone number coming for different brands) mapped with Lead Quality %: tiles, insights, charts, tables, brand matrix
  *   Brand Performance : the same as Leader Performance (MTD) with the columns swapped: Brand Name in column A, Sales Leader Name in column B,
  *                       rows grouped by brand (brand name shown once per brand)
  *
@@ -31,7 +32,7 @@
  *
  * "Performance > Send Email": sends ONE e-mail (to CFG.EMAIL_TO): month-end lead projection as the headline, an "Actions needed" block
  *   (action, owner, by when), brand-wise table (lead target, CPL actual vs target, cost per CRM lead, spend), sales leader-wise lead gaps
- *   (leads only), the top 5 leader x brand lead gaps and a Lead Frequency table (the same phone number coming for different brands, brand-wise). Brands over budget are split into: Pause (target met), Cost efficiency (over
+ *   (leads only), the top 5 leader x brand lead gaps and a Lead Frequency analysis (the same phone number coming for different brands: insights, Lead Frequency bands, brand-wise and sales leader-wise tables with Lead Quality %, brand pairs). Brands over budget are split into: Pause (target met), Cost efficiency (over
  *   budget and short on leads), and low leads under budget (fix tracking / sync, creative or conversion; never "spend more" unless the
  *   budget left can close the gap). CPL = Meta spend / Meta leads (as in the Master); cost per CRM lead = Meta spend / CRM Facebook leads.
  *
@@ -43,6 +44,7 @@ const CFG = {
   OUT_SHEET_ID: 'PASTE_THIS_SHEET_ID', // this sheet
   OUT_TAB:      'Leader Performance',                            // MTD tab (was named 'Performance'; renamed automatically on refresh, see RENAME_TABS)
   FTD_TAB:      'FTD Performance',                               // FTD tab
+  LF_TAB:       'Lead Frequency Dashboard',                      // brand-wise and sales leader-wise Lead Frequency mapped with Lead Quality %
   BRAND_TAB:    'Brand Performance',                             // MTD tab with Brand in column A and Sales Leader in column B
   DASH_TAB:     'Master Dashboard',                              // dashboard tab
   RENAME_TABS:  { 'Performance': 'Leader Performance' },         // old tab name -> new name: renamed on refresh when the old tab exists and the new one does not
@@ -146,6 +148,7 @@ function onOpen() {
     .createMenu('Performance')
     .addItem('Refresh data', 'refreshPerformance')
     .addItem('Refresh Brand Performance (1 tab)', 'refreshBrandPerformance')
+    .addItem('Refresh Lead Frequency Dashboard (1 tab)', 'refreshLeadFrequency')
     .addItem('Refresh MTM-Trends (2 tabs)', 'refreshMtmTrends')
     .addSeparator()
     .addItem('Send Email', 'sendImprovementEmail')
@@ -164,6 +167,7 @@ function refreshPerformance() {
   writePeriod_(out, ftd);
   writePeriod_(out, brandView_(mtd));                   // Brand Performance: same data as Leader Performance, brand first
   buildDashboard_(out, ctx, mtd, ftd);
+  if (ctx.leadFreq.ok) lfWriteDashboard_(out, ctx, ctx.leadFreq);
   orderTabs_(out);
   if (!ctx.leadFreq.ok) out.toast('Lead Frequency is empty: ' + (ctx.leadFreq.note || 'no lead id found') + ' (see CFG.LEAD_ID_HEADERS).', 'Performance', 10);
   out.toast('Refreshed: Master Dashboard, Leader Performance (MTD, ' + mtd.rows.length + ' rows), FTD Performance (' +
@@ -416,37 +420,56 @@ function improvementReport_(mtd, info) {
     : '<p style="margin:0;font-size:13px">No leader x brand row is short of its lead target.</p>') +
     (metP.length ? '<p style="margin:6px 0 0;font-size:12px;color:#2e7d32">Met requirement (' + metP.length + '): ' + cap(metP, 8) + '.</p>' : '');
 
-  // ---- Lead Frequency analysis: how many times the same phone number (unique lead) came for different brands (MTD)
-  const fq = info.freq;
-  const fqRows = fq ? Object.keys(fq.brands).map(k => fq.brands[k]).filter(a => a.uniq > 0).map(a => {
-    const top = Object.keys(a.pairs).map(o => a.pairs[o]).sort((x, y) => y.n - x.n || x.name.localeCompare(y.name)).slice(0, 3);
-    return Object.assign({}, a, { pct: a.multi * 100 / a.uniq, avg: a.sumN / a.uniq, top: top });
-  }).sort((a, b) => b.multi - a.multi || b.pct - a.pct || a.name.localeCompare(b.name)) : [];
-  const pairBest = {};
-  fqRows.forEach(a => Object.keys(a.pairs).forEach(o => {
-    const k = [norm_(a.name), o].sort().join('|'), n = a.pairs[o].n;
-    if (!pairBest[k] || n > pairBest[k].n) pairBest[k] = { a: a.name, b: a.pairs[o].name, n: n };
-  }));
-  const topPairs = Object.keys(pairBest).map(k => pairBest[k]).sort((x, y) => y.n - x.n).slice(0, 5);
-  const fqAll = fq && fq.uniq > 0 ? fq.multi * 100 / fq.uniq : 0;
+  // ---- Lead Frequency analysis (MTD, unique phone numbers): brand-wise and sales leader-wise, with lead quality. Same analysis as the Lead Frequency Dashboard tab.
+  const fq = info.freq, FV = fq ? lfView_(fq) : null;
+  const fqAll = FV && FV.all.pct != null ? FV.all.pct : 0;
+  const pq = v => v == null ? '-' : p1_(v) + '%';
+  const qd = d => d == null ? '-' : (d >= 0 ? '+' : '') + p1_(d);
+  const tdc = (v, color) => '<td style="padding:6px 8px;border-bottom:1px solid #e0e0e0;font-size:12px;white-space:nowrap;text-align:right;color:' + color + ';font-weight:bold">' + v + '</td>';
+  const fqMore = (n, what) => n > 0 ? '<p style="margin:4px 0 0;font-size:12px;color:#666">+ ' + n + ' more ' + what + ': see the ' + esc_(CFG.LF_TAB) + ' tab.</p>' : '';
+  const dqColor = d => d == null ? '#555' : (d < -1 ? RED : (d > 1 ? '#2e7d32' : '#555'));
   const histTxt = fq ? Object.keys(fq.hist).map(Number).filter(n => n > 1).sort((a, b) => a - b).map(n => inr_(fq.hist[n]) + ' came for ' + n + ' brands').join(', ') : '';
-  const fqSummary = fq
-    ? 'Unique phone numbers (MTD): <b>' + inr_(fq.uniq) + '</b>. Came for one brand only: ' + inr_(fq.uniq - fq.multi) + '. Came for 2 or more brands: <b>' + inr_(fq.multi) + ' (' + p1_(fqAll) + '%)</b>' +
-      (histTxt ? ' (' + histTxt + ')' : '') + '.' + (topPairs.length ? ' Most common brand pairs: ' + topPairs.map(p => esc_(p.a) + ' + ' + esc_(p.b) + ' (' + inr_(p.n) + ')').join(', ') + '.' : '')
+  const fqSummary = FV
+    ? 'Unique phone numbers (MTD): <b>' + inr_(FV.all.uniq) + '</b>. Came for one brand only: ' + inr_(FV.all.uniq - FV.all.multi) + '. Came for 2 or more brands: <b>' + inr_(FV.all.multi) + ' (' + pq(FV.all.pct) + ')</b>' +
+      (histTxt ? ' (' + histTxt + ')' : '') + '.' + (FV.all.dq != null ? ' Lead Quality: repeat leads <b>' + pq(FV.all.qmp) + '</b> vs single-brand leads <b>' + pq(FV.all.q1p) + '</b> (' + qd(FV.all.dq) + ' pts).' : '')
     : 'Lead Frequency analysis is not available: ' + esc_(info.freqNote || 'no lead id found') + '.';
-  const freqTable = h3('4. Lead Frequency: the same phone number coming for different brands (MTD)') +
-    '<p style="margin:0 0 6px;font-size:12px;color:#37474f">' + fqSummary + '</p>' + (fqRows.length
-    ? '<table style="border-collapse:collapse;width:100%;max-width:860px"><tr><th ' + thL + '>Brand</th><th ' + th + '>Unique leads</th><th ' + th + '>One brand only</th><th ' + th + '>2 brands</th>' +
-      '<th ' + th + '>3 brands</th><th ' + th + '>4+ brands</th><th ' + th + '>Repeat leads</th><th ' + th + '>Repeat %</th><th ' + th + '>Avg brands / lead</th><th ' + thL + '>Also came for (top 3)</th></tr>' +
-      fqRows.slice(0, MAX).map(a => '<tr>' + td(esc_(a.name), false, true) + td(inr_(a.uniq)) + td(inr_(a.n1)) + td(inr_(a.n2)) + td(inr_(a.n3)) + td(inr_(a.n4)) +
-        td(inr_(a.multi), a.pct > fqAll) + td(p1_(a.pct) + '%', a.pct > fqAll) + td(a.avg.toFixed(2)) +
-        td(a.top.length ? a.top.map(p => esc_(p.name) + ' (' + inr_(p.n) + ')').join(', ') : '-', false, true) + '</tr>').join('') + '</table>' +
-      more(fqRows.length - MAX, 'brands') +
-      '<p style="margin:4px 0 0;font-size:11px;color:#777">Lead Frequency = number of different brands a unique phone number (last 10 digits of the TAT Source Sheet lead id) came for. A repeat lead is counted under each of its brands, so brand rows add up to more than the unique total. Red = repeat % above the overall ' + p1_(fqAll) + '%. Leads with no phone number in the TAT sheet are not counted.</p>'
-    : '') ;
-  const freqText = '\n\n4. Lead Frequency (same phone number for different brands, MTD)\n ' + strip(fqSummary) +
-    (fqRows.length ? '\n' + fqRows.slice(0, MAX).map(a => ' - ' + a.name + ': ' + inr_(a.uniq) + ' unique leads, ' + inr_(a.multi) + ' repeat (' + p1_(a.pct) + '%), 2 brands ' + inr_(a.n2) + ', 3 brands ' + inr_(a.n3) +
-      ', 4+ brands ' + inr_(a.n4) + ', avg ' + a.avg.toFixed(2) + ' brands/lead' + (a.top.length ? '; also came for ' + a.top.map(p => p.name + ' (' + inr_(p.n) + ')').join(', ') : '')).join('\n') : '');
+  const fqIns = FV ? FV.insights.slice(0, 9) : [];
+  const fqBrands = FV ? FV.brands.slice(0, MAX) : [], fqLeaders = FV ? FV.leaders.slice(0, MAX) : [], fqBands = FV ? FV.bands.filter(b => b.n > 0) : [];
+  const fqPairs = FV ? FV.pairs.slice(0, 5) : [], fqLb = FV ? FV.lb.filter(x => x.multi > 0).slice(0, 5) : [];
+  const fqTab = (head, body) => '<table style="border-collapse:collapse;width:100%;max-width:860px"><tr>' + head + '</tr>' + body + '</table>';
+  const freqTable = h3('4. Lead Frequency analysis: the same phone number coming for different brands, with lead quality (MTD)') +
+    '<p style="margin:0 0 6px;font-size:12px;color:#37474f">' + fqSummary + '</p>' +
+    (fqIns.length ? '<ul style="margin:4px 0 8px 18px;padding:0">' + fqIns.map(x => '<li style="margin:3px 0;font-size:12px;color:' + x.c + '">' + esc_(x.t) + '</li>').join('') + '</ul>' : '') +
+    (fqBands.length ? '<p style="margin:8px 0 3px;font-size:12px;font-weight:bold;color:#0d47a1">4a. By Lead Frequency (number of brands a lead came for)</p>' +
+      fqTab('<th ' + thL + '>Brands the lead came for</th><th ' + th + '>Lead-brand entries</th><th ' + th + '>Share %</th><th ' + th + '>Quality leads</th><th ' + th + '>Quality %</th>',
+        fqBands.map(b => '<tr>' + td(b.label, false, true) + td(inr_(b.n)) + td(pq(b.share)) + td(b.qp == null ? '-' : inr_(b.q)) + td(pq(b.qp)) + '</tr>').join('')) : '') +
+    (fqBrands.length ? '<p style="margin:10px 0 3px;font-size:12px;font-weight:bold;color:#0d47a1">4b. Brand-wise Lead Frequency and lead quality</p>' +
+      fqTab('<th ' + thL + '>Brand</th><th ' + th + '>Unique leads</th><th ' + th + '>Repeat leads</th><th ' + th + '>Repeat %</th><th ' + th + '>2 / 3 / 4+ brands</th><th ' + th + '>Avg brands / lead</th>' +
+        '<th ' + th + '>Quality % (all)</th><th ' + th + '>Quality % single</th><th ' + th + '>Quality % repeat</th><th ' + th + '>Repeat - single (pts)</th><th ' + th + '>FTD repeat</th><th ' + thL + '>Also came for (top 3)</th>',
+        fqBrands.map(a => '<tr>' + td(esc_(a.name), false, true) + td(inr_(a.uniq)) + td(inr_(a.multi), a.pct > fqAll) + td(pq(a.pct), a.pct > fqAll) + td(inr_(a.n2) + ' / ' + inr_(a.n3) + ' / ' + inr_(a.n4)) +
+          td(a.avg.toFixed(2)) + td(pq(a.qp)) + td(pq(a.q1p)) + td(pq(a.qmp)) + tdc(qd(a.dq), dqColor(a.dq)) + td(inr_(a.fM)) +
+          td(a.top.length ? a.top.slice(0, 3).map(p => esc_(p.name) + ' (' + inr_(p.n) + ')').join(', ') : '-', false, true) + '</tr>').join('')) +
+      fqMore(FV.brands.length - fqBrands.length, 'brands') : '') +
+    (fqLeaders.length ? '<p style="margin:10px 0 3px;font-size:12px;font-weight:bold;color:#0d47a1">4c. Sales Leader-wise Lead Frequency and lead quality</p>' +
+      fqTab('<th ' + thL + '>Sales Leader</th><th ' + th + '>Unique leads</th><th ' + th + '>Repeat leads</th><th ' + th + '>Repeat %</th><th ' + th + '>Avg brands / lead</th><th ' + th + '>Quality % (all)</th>' +
+        '<th ' + th + '>Quality % single</th><th ' + th + '>Quality % repeat</th><th ' + th + '>Repeat - single (pts)</th>',
+        fqLeaders.map(a => '<tr>' + td(esc_(a.name), false, true) + td(inr_(a.uniq)) + td(inr_(a.multi), a.pct > fqAll) + td(pq(a.pct), a.pct > fqAll) + td(a.avg.toFixed(2)) + td(pq(a.qp)) + td(pq(a.q1p)) + td(pq(a.qmp)) +
+          tdc(qd(a.dq), dqColor(a.dq)) + '</tr>').join('')) + fqMore(FV.leaders.length - fqLeaders.length, 'sales leaders') : '') +
+    (fqLb.length ? '<p style="margin:10px 0 3px;font-size:12px;font-weight:bold;color:#0d47a1">4d. Sales Leader x Brand: biggest repeat-lead pools</p>' +
+      fqTab('<th ' + thL + '>Sales Leader</th><th ' + thL + '>Brand</th><th ' + th + '>Unique leads</th><th ' + th + '>Repeat leads</th><th ' + th + '>Repeat %</th><th ' + th + '>Quality % repeat</th><th ' + th + '>Quality % single</th>',
+        fqLb.map(a => '<tr>' + td(esc_(a.leader), false, true) + td(esc_(a.brand), false, true) + td(inr_(a.uniq)) + td(inr_(a.multi)) + td(pq(a.pct), a.pct > fqAll) + td(pq(a.qmp)) + td(pq(a.q1p)) + '</tr>').join('')) : '') +
+    (fqPairs.length ? '<p style="margin:10px 0 3px;font-size:12px;font-weight:bold;color:#0d47a1">4e. Most shared audiences (brand pairs)</p>' +
+      fqTab('<th ' + thL + '>Brand pair</th><th ' + th + '>Leads in both</th><th ' + th + '>% of first brand\'s leads</th>',
+        fqPairs.map(p => '<tr>' + td(esc_(p.a) + ' + ' + esc_(p.b), false, true) + td(inr_(p.n)) + td(pq(p.share)) + '</tr>').join('')) : '') +
+    (FV ? '<p style="margin:6px 0 0;font-size:11px;color:#777">Lead Frequency = number of different brands a unique phone number (last 10 digits of the TAT Source Sheet lead id) came for; a repeat lead has 2 or more. A repeat lead is counted under each of its brands in 4b, so brand rows add up to more than the unique total; 4c counts a phone once per Sales Leader. Quality % = Quality leads x 100 / leads (Status in the Quality list). Red = repeat % above the overall ' + pq(fqAll) + ' or repeat leads weaker than single-brand leads. Leads with no phone number are not counted. Charts, the brand matrix and the daily trend are on the "' + esc_(CFG.LF_TAB) + '" tab.</p>' : '');
+  const freqText = '\n\n4. Lead Frequency analysis (same phone number for different brands, with lead quality, MTD)\n ' + strip(fqSummary) +
+    (fqIns.length ? '\n' + fqIns.map(x => ' * ' + x.t).join('\n') : '') +
+    (fqBands.length ? '\n By Lead Frequency:\n' + fqBands.map(b => ' - ' + b.label + ': ' + inr_(b.n) + ' entries (' + pq(b.share) + '), Quality ' + pq(b.qp)).join('\n') : '') +
+    (fqBrands.length ? '\n By brand:\n' + fqBrands.map(a => ' - ' + a.name + ': ' + inr_(a.uniq) + ' unique, ' + inr_(a.multi) + ' repeat (' + pq(a.pct) + '), 2/3/4+ brands ' + inr_(a.n2) + '/' + inr_(a.n3) + '/' + inr_(a.n4) +
+      ', Quality all ' + pq(a.qp) + ', single ' + pq(a.q1p) + ', repeat ' + pq(a.qmp) + (a.top.length ? '; also came for ' + a.top.slice(0, 3).map(p => p.name + ' (' + inr_(p.n) + ')').join(', ') : '')).join('\n') : '') +
+    (fqLeaders.length ? '\n By Sales Leader:\n' + fqLeaders.map(a => ' - ' + a.name + ': ' + inr_(a.uniq) + ' unique, ' + inr_(a.multi) + ' repeat (' + pq(a.pct) + '), Quality all ' + pq(a.qp) + ', single ' + pq(a.q1p) + ', repeat ' + pq(a.qmp)).join('\n') : '') +
+    (fqLb.length ? '\n Biggest Sales Leader x Brand repeat pools:\n' + fqLb.map(a => ' - ' + a.leader + ' | ' + a.brand + ': ' + inr_(a.multi) + ' repeat of ' + inr_(a.uniq) + ' (' + pq(a.pct) + ')').join('\n') : '') +
+    (fqPairs.length ? '\n Most shared audiences:\n' + fqPairs.map(p => ' - ' + p.a + ' + ' + p.b + ': ' + inr_(p.n) + ' leads').join('\n') : '');
 
   const html =
     '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#222;line-height:1.5;max-width:880px">' +
@@ -567,6 +590,7 @@ function leadFreqFromTat_(ctx) {
     const read = c => sh.getRange(2, c + 1, nRows, 1).getValues();
     const ids = idCols.map(read), cBrand = read(colOf('Brand')), cMail = read(colOf('Assignee emailid')),
           cSrc = read(colOf('Lead Source')), cCreated = read(colOf('Created On'));
+    const cStat = colOf('Status') >= 0 ? read(colOf('Status')) : null;       // optional: needed for the Quality % of the Lead Frequency Dashboard
     const keyOf = i => {
       for (let j = 0; j < ids.length; j++) {
         const s = clean_(ids[j][i][0]);
@@ -594,7 +618,7 @@ function leadFreqFromTat_(ctx) {
       if (w < set.loWall || w >= set.hiWall) continue;
       const leader = mtmLeader_(set, cMail[i][0]);
       if (ctx.exLead.has(norm_(leader))) continue;
-      rows.push({ k: k, leader: leader, brand: brand, src: canonSource_(cSrc[i][0]), w: w });
+      rows.push({ k: k, leader: leader, brand: brand, src: canonSource_(cSrc[i][0]), w: w, q: cStat ? ctx.qualSet.has(normStatus_(cStat[i][0])) : false });
     }
     const out = { ok: true, MTD: {}, FTD: {} };
     const add = (o, r) => { const pk = norm_(r.leader) + '|' + norm_(r.brand); const m = o[pk] || (o[pk] = {}); m[r.src] = (m[r.src] || 0) + 1; };
@@ -605,22 +629,54 @@ function leadFreqFromTat_(ctx) {
       if (!seenM[u]) { seenM[u] = true; add(out.MTD, r); }
       if (r.w >= set.hiWall - MTM_DAY && !seenF[u]) { seenF[u] = true; add(out.FTD, r); }
     });
-    // ---- analysis for the e-mail: brand-wise Lead Frequency (MTD, unique phone numbers). Frequency of a lead = number of different brands it came for.
-    const an = { brands: {}, uniq: 0, multi: 0, hist: {} };
-    const seenB = {}, seenK = {};
+    // ---- analysis (MTD, unique phone numbers). Frequency of a lead = number of different brands its phone number came for.
+    //      Quality = the lead's Status (TAT Source Sheet) is in CFG.QUALITY_STATUSES. A lead-brand entry is Quality if any of its rows is Quality.
+    const an = { qOk: !!cStat, brands: {}, leaders: {}, lb: {}, bands: {}, days: {}, hist: {},
+                 uniq: 0, multi: 0, ftdUniq: 0, ftdMulti: 0, units: 0, uq: 0, ru: 0, rq: 0 };
+    const qPB = {}, qPL = {}, qPLB = {}, qPD = {};
     rows.forEach(r => {
-      const bk = norm_(r.brand), u = r.k + '|' + bk;
-      if (seenB[u]) return;
-      seenB[u] = true;
-      const names = brandsOf[r.k], nb = Object.keys(names).length;
-      const a = an.brands[bk] || (an.brands[bk] = { name: r.brand, uniq: 0, n1: 0, n2: 0, n3: 0, n4: 0, multi: 0, sumN: 0, pairs: {} });
-      a.uniq++; a.sumN += nb;
-      if (nb === 1) a.n1++; else if (nb === 2) a.n2++; else if (nb === 3) a.n3++; else a.n4++;
-      if (nb > 1) {
-        a.multi++;
-        Object.keys(names).forEach(o => { if (o !== bk) { const p = a.pairs[o] || (a.pairs[o] = { name: names[o], n: 0 }); p.n++; } });
+      if (!r.q) return;
+      const bk0 = norm_(r.brand), lk0 = norm_(r.leader);
+      qPB[r.k + '|' + bk0] = 1; qPL[r.k + '|' + lk0] = 1; qPLB[r.k + '|' + lk0 + '|' + bk0] = 1; qPD[r.k + '|' + Math.floor(r.w / MTM_DAY)] = 1;
+    });
+    const seenB = {}, seenBF = {}, seenK = {}, seenKF = {}, seenL = {}, seenLB = {}, seenD = {};
+    const bump = (x, rep, q, nb) => { x.uniq++; x.sumN += nb; x.q += q; if (rep) { x.multi++; x.qm += q; } };
+    rows.forEach(r => {
+      const bk = norm_(r.brand), lk = norm_(r.leader), names = brandsOf[r.k], nb = Object.keys(names).length, rep = nb > 1;
+      const day = Math.floor(r.w / MTM_DAY), inF = r.w >= set.hiWall - MTM_DAY;
+      const ub = r.k + '|' + bk;
+      const a = an.brands[bk] || (an.brands[bk] = { name: r.brand, uniq: 0, n1: 0, n2: 0, n3: 0, n4: 0, multi: 0, sumN: 0, q: 0, qm: 0, fU: 0, fM: 0, pairs: {} });
+      if (!seenB[ub]) {
+        seenB[ub] = true;
+        const q = qPB[ub] ? 1 : 0;
+        bump(a, rep, q, nb);
+        if (nb === 1) a.n1++; else if (nb === 2) a.n2++; else if (nb === 3) a.n3++; else a.n4++;
+        if (rep) Object.keys(names).forEach(o => { if (o !== bk) { const p = a.pairs[o] || (a.pairs[o] = { name: names[o], n: 0 }); p.n++; } });
+        const bd = an.bands[Math.min(nb, 4)] || (an.bands[Math.min(nb, 4)] = { n: 0, q: 0 });
+        bd.n++; bd.q += q;
+        an.units++; an.uq += q; if (rep) { an.ru++; an.rq += q; }
       }
-      if (!seenK[r.k]) { seenK[r.k] = true; an.uniq++; if (nb > 1) an.multi++; an.hist[nb] = (an.hist[nb] || 0) + 1; }
+      if (inF && !seenBF[ub]) { seenBF[ub] = true; a.fU++; if (rep) a.fM++; }
+      if (!seenK[r.k]) { seenK[r.k] = true; an.uniq++; if (rep) an.multi++; an.hist[nb] = (an.hist[nb] || 0) + 1; }
+      if (inF && !seenKF[r.k]) { seenKF[r.k] = true; an.ftdUniq++; if (rep) an.ftdMulti++; }
+      const ul = r.k + '|' + lk;
+      if (!seenL[ul]) {
+        seenL[ul] = true;
+        const l = an.leaders[lk] || (an.leaders[lk] = { name: r.leader, uniq: 0, multi: 0, sumN: 0, q: 0, qm: 0 });
+        bump(l, rep, qPL[ul] ? 1 : 0, nb);
+      }
+      const ulb = ul + '|' + bk;
+      if (!seenLB[ulb]) {
+        seenLB[ulb] = true;
+        const x = an.lb[lk + '|' + bk] || (an.lb[lk + '|' + bk] = { leader: r.leader, brand: r.brand, uniq: 0, multi: 0, sumN: 0, q: 0, qm: 0 });
+        bump(x, rep, qPLB[ulb] ? 1 : 0, nb);
+      }
+      const ud = r.k + '|' + day;
+      if (!seenD[ud]) {
+        seenD[ud] = true;
+        const d = an.days[day] || (an.days[day] = { label: Utilities.formatDate(new Date(day * MTM_DAY), 'UTC', 'd MMM'), uniq: 0, multi: 0, sumN: 0, q: 0, qm: 0 });
+        bump(d, rep, qPD[ud] ? 1 : 0, nb);
+      }
     });
     out.analysis = an;
     return out;
@@ -1439,6 +1495,292 @@ function buildDashboard_(out, ctx, mtd, ftd) {
   return { failedChecks: failed };
 }
 
+/* ------------------------------ Lead Frequency: analysis view (shared by the dashboard tab and the e-mail) ------------------------------ */
+
+/**
+ * Turns the raw Lead Frequency analysis into brand rows, leader rows, frequency bands, brand pairs, a brand matrix, a daily trend and plain-language insights.
+ * Pure function (no Apps Script services). Lead Frequency of a lead = number of different brands its phone number came for.
+ * Repeat lead = a lead with Lead Frequency 2 or more. Quality % = Quality leads x 100 / leads (Quality = Status in CFG.QUALITY_STATUSES).
+ */
+function lfView_(an) {
+  const G = '#1b5e20', O = '#e65100', R = '#b71c1c', B = '#0d47a1';
+  const pct = (a, b) => b > 0 ? a * 100 / b : null;
+  const qpc = (a, b) => an.qOk ? pct(a, b) : null;
+  const seg = x => {
+    const s = Object.assign({}, x, { n1: x.uniq - x.multi, pct: pct(x.multi, x.uniq), avg: x.uniq > 0 ? x.sumN / x.uniq : null,
+      qp: qpc(x.q, x.uniq), q1p: qpc(x.q - x.qm, x.uniq - x.multi), qmp: qpc(x.qm, x.multi) });
+    s.dq = s.q1p != null && s.qmp != null ? s.qmp - s.q1p : null;                 // Quality of repeat leads minus Quality of single-brand leads (pts)
+    return s;
+  };
+  const byRepeat = (a, b) => b.multi - a.multi || (b.pct || 0) - (a.pct || 0) || String(a.name).localeCompare(String(b.name));
+  const brands = Object.keys(an.brands).map(k => an.brands[k]).filter(a => a.uniq > 0).map(a => {
+    const s = seg(a);
+    s.top = Object.keys(a.pairs).map(o => a.pairs[o]).sort((x, y) => y.n - x.n || x.name.localeCompare(y.name));
+    return s;
+  }).sort(byRepeat);
+  const leaders = Object.keys(an.leaders).map(k => seg(an.leaders[k])).filter(a => a.uniq > 0).sort(byRepeat);
+  const lb = Object.keys(an.lb).map(k => seg(an.lb[k])).filter(a => a.uniq > 0).sort((a, b) => b.multi - a.multi || b.uniq - a.uniq || a.leader.localeCompare(b.leader));
+  const all = { uniq: an.uniq, multi: an.multi, pct: pct(an.multi, an.uniq), units: an.units, avg: an.uniq > 0 ? an.units / an.uniq : null,
+    qp: qpc(an.uq, an.units), q1p: qpc(an.uq - an.rq, an.units - an.ru), qmp: qpc(an.rq, an.ru), ru: an.ru };
+  all.dq = all.q1p != null && all.qmp != null ? all.qmp - all.q1p : null;
+  const bands = [1, 2, 3, 4].map(n => {
+    const b = an.bands[n] || { n: 0, q: 0 };
+    return { n: b.n, q: b.q, label: n === 1 ? '1 brand (single)' : (n === 4 ? '4+ brands' : n + ' brands'), share: pct(b.n, an.units), qp: qpc(b.q, b.n) };
+  });
+  const pb = {};
+  brands.forEach(a => Object.keys(a.pairs).forEach(o => {
+    const k = [norm_(a.name), o].sort().join('|'), n = a.pairs[o].n;
+    if (!pb[k] || n > pb[k].n) pb[k] = { a: a.name, b: a.pairs[o].name, n: n, share: pct(n, a.uniq), aUniq: a.uniq };
+  }));
+  const pairs = Object.keys(pb).map(k => pb[k]).sort((x, y) => y.n - x.n || x.a.localeCompare(y.a));
+  const mBrands = brands.filter(a => a.multi > 0).slice(0, 15);
+  const matrix = mBrands.map(a => mBrands.map(b => norm_(a.name) === norm_(b.name) ? null : ((a.pairs[norm_(b.name)] || {}).n || 0)));
+  const days = Object.keys(an.days).map(Number).sort((a, b) => a - b).map(k => seg(an.days[k]));
+
+  // ---- insights, most important first. Colour: red problem, orange watch, green good, blue info.
+  const f1 = p1_, sg = d => (d >= 0 ? '+' : '') + f1(d);
+  const ins = [];
+  if (all.uniq > 0) ins.push({ c: B, t: 'Overall (MTD): ' + inr_(all.uniq) + ' unique phone numbers; ' + inr_(all.multi) + ' (' + f1(all.pct) + '%) came for 2 or more brands. Counted brand by brand that is ' + inr_(all.units) +
+    ' lead-brand entries, so one unique lead sits under ' + all.avg.toFixed(2) + ' brands on average.' });
+  if (an.qOk && all.dq != null) ins.push({ c: all.dq < -1 ? R : (all.dq > 1 ? G : B), t: 'Lead quality: leads that came for 2+ brands are Quality ' + f1(all.qmp) + '% against ' + f1(all.q1p) + '% for single-brand leads (' + sg(all.dq) + ' pts). ' +
+    (all.dq < -1 ? 'Repeat leads are weaker: they are shopping around and convert less.' : (all.dq > 1 ? 'Repeat leads are stronger: interest in more than one brand is a buying signal.' : 'Repeat leads are about as good as single-brand leads.')) });
+  const bq = bands.filter(b => b.n >= 10 && b.qp != null);
+  if (an.qOk && bq.length >= 2) {
+    const lo = bq[0], hi = bq[bq.length - 1];
+    ins.push({ c: hi.qp < lo.qp - 1 ? R : (hi.qp > lo.qp + 1 ? G : B), t: 'Quality % by Lead Frequency: ' + bq.map(b => b.label + ' ' + f1(b.qp) + '%').join(' | ') + '. ' +
+      (hi.qp < lo.qp - 1 ? 'The more brands a lead asks for, the lower the Quality: do not count such leads at full value.' : (hi.qp > lo.qp + 1 ? 'The more brands a lead asks for, the higher the Quality.' : 'Quality does not move much with Lead Frequency.')) });
+  }
+  const bBig = brands.filter(a => a.uniq >= 30);
+  if (bBig.length) {
+    const top = bBig.slice().sort((a, b) => b.pct - a.pct).slice(0, 3);
+    ins.push({ c: O, t: 'Highest repeat share (brands with 30+ unique leads): ' + top.map(a => a.name + ' ' + f1(a.pct) + '% (' + inr_(a.multi) + ' of ' + inr_(a.uniq) + ')').join(', ') +
+      '. These brands share their audience most with other brands (overall ' + f1(all.pct || 0) + '%).' });
+    const low = bBig.slice().sort((a, b) => a.pct - b.pct).slice(0, 2);
+    if (low.length) ins.push({ c: G, t: 'Most exclusive audience (lowest repeat share): ' + low.map(a => a.name + ' ' + f1(a.pct) + '%').join(', ') + '.' });
+  }
+  const bq2 = brands.filter(a => a.multi >= 10 && a.dq != null);
+  if (an.qOk && bq2.length) {
+    const worst = bq2.slice().sort((a, b) => a.dq - b.dq)[0], best = bq2.slice().sort((a, b) => b.dq - a.dq)[0];
+    ins.push({ c: worst.dq < -1 ? R : B, t: 'Repeat vs single-brand quality by brand (10+ repeat leads): weakest repeat leads ' + worst.name + ' (Quality ' + f1(worst.qmp) + '% vs ' + f1(worst.q1p) + '%, ' + sg(worst.dq) + ' pts); ' +
+      (best.name !== worst.name ? 'strongest ' + best.name + ' (' + f1(best.qmp) + '% vs ' + f1(best.q1p) + '%, ' + sg(best.dq) + ' pts).' : '') });
+  }
+  if (pairs.length) ins.push({ c: B, t: 'Most shared audiences (leads that came for both brands): ' + pairs.slice(0, 4).map(p => p.a + ' + ' + p.b + ' (' + inr_(p.n) + ', ' + f1(p.share) + '% of ' + p.a + ' leads)').join(', ') +
+    '. The same people are being paid for twice: review overlapping audiences and exclusions between these brands.' });
+  const lBig = leaders.filter(a => a.uniq >= 30);
+  if (lBig.length > 1) {
+    const hi = lBig.slice().sort((a, b) => b.pct - a.pct).slice(0, 3);
+    ins.push({ c: O, t: 'Sales Leaders handling the most repeat leads (30+ unique leads): ' + hi.map(a => a.name + ' ' + f1(a.pct) + '% (' + inr_(a.multi) + ')').join(', ') + '. A repeat lead already talked to for another brand needs a joined-up pitch, not a fresh one.' });
+  }
+  const lq = leaders.filter(a => a.multi >= 10 && a.dq != null);
+  if (an.qOk && lq.length > 1) {
+    const w = lq.slice().sort((a, b) => a.qmp - b.qmp)[0], b2 = lq.slice().sort((a, b) => b.qmp - a.qmp)[0];
+    ins.push({ c: B, t: 'Quality of repeat leads by Sales Leader (10+ repeat leads): lowest ' + w.name + ' ' + f1(w.qmp) + '% (single-brand ' + f1(w.q1p) + '%), highest ' + b2.name + ' ' + f1(b2.qmp) + '% (single-brand ' + f1(b2.q1p) + '%).' });
+  }
+  if (lb.length && lb[0].multi > 0) ins.push({ c: B, t: 'Biggest Sales Leader x Brand repeat pools: ' + lb.filter(x => x.multi > 0).slice(0, 3).map(x => x.leader + ' | ' + x.brand + ' ' + inr_(x.multi) + ' repeat of ' + inr_(x.uniq) + ' (' + f1(x.pct) + '%)').join(', ') + '.' });
+  if (days.length >= 6) {
+    const a1 = days.slice(-3), a0 = days.slice(0, -3);
+    const sm = (arr, f) => arr.reduce((t, d) => t + d[f], 0);
+    const r1 = pct(sm(a1, 'multi'), sm(a1, 'uniq')), r0 = pct(sm(a0, 'multi'), sm(a0, 'uniq'));
+    if (r1 != null && r0 != null) ins.push({ c: r1 > r0 + 1 ? O : (r1 < r0 - 1 ? G : B), t: 'Trend: repeat share of the last 3 days is ' + f1(r1) + '% against ' + f1(r0) + '% earlier in the month (' + (r1 > r0 + 1 ? 'rising' : (r1 < r0 - 1 ? 'falling' : 'steady')) + ').' });
+  }
+  if (an.ftdUniq > 0) ins.push({ c: B, t: 'FTD (report day): ' + inr_(an.ftdUniq) + ' unique phone numbers, ' + inr_(an.ftdMulti) + ' (' + f1(an.ftdMulti * 100 / an.ftdUniq) + '%) came for 2 or more brands.' });
+  ins.push({ c: '#546e7a', t: 'Data note: a lead is a phone number (last 10 digits of the TAT Source Sheet lead id); its brands = every brand that number appears under in the sheet; all lead sources are included. Rows without a phone number are not counted. ' +
+    (an.qOk ? 'Quality = lead Status in the Quality list; a lead-brand entry is Quality if any of its rows is Quality.' : 'The TAT Source Sheet has no Status column, so Quality % is not shown.') });
+  return { brands: brands, leaders: leaders, lb: lb, all: all, bands: bands, pairs: pairs, mBrands: mBrands, matrix: matrix, days: days, insights: ins };
+}
+
+/* ------------------------------ Lead Frequency Dashboard tab ------------------------------ */
+
+/** Refreshes only the Lead Frequency Dashboard tab (the other tabs are not touched). */
+function refreshLeadFrequency() {
+  const ctx = loadContext_(true);
+  if (!ctx.leadFreq.ok) throw new Error('Lead Frequency could not be built: ' + (ctx.leadFreq.note || 'no lead id found'));
+  const out = SpreadsheetApp.openById(CFG.OUT_SHEET_ID);
+  lfWriteDashboard_(out, ctx, ctx.leadFreq);
+  orderTabs_(out);
+  out.setActiveSheet(out.getSheetByName(CFG.LF_TAB));
+  out.toast('Refreshed: ' + CFG.LF_TAB + '.', 'Performance', 6);
+}
+
+/**
+ * Lead Frequency Dashboard: brand-wise and sales leader-wise Lead Frequency mapped with Lead Quality %.
+ * Lead Frequency of a lead = number of different brands the same phone number came for (TAT Source Sheet). Repeat lead = 2 or more brands.
+ * Sections: tiles, key insights, 8 charts, brand table, sales leader table, Lead Frequency bands, daily trend, top brand pairs, brand x brand matrix, leader x brand pools.
+ */
+function lfWriteDashboard_(out, ctx, fl) {
+  const NCOL = 16, SOLID = SpreadsheetApp.BorderStyle.SOLID;
+  const an = fl.analysis, V = lfView_(an), A = V.all;
+  const sh = out.getSheetByName(CFG.LF_TAB) || out.insertSheet(CFG.LF_TAB);
+  sh.getCharts().forEach(c => sh.removeChart(c));
+  sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+  sh.clear();
+  if (sh.getMaxColumns() < NCOL) sh.insertColumnsAfter(sh.getMaxColumns(), NCOL - sh.getMaxColumns());
+  if (sh.getMaxRows() < 450) sh.insertRowsAfter(sh.getMaxRows(), 450 - sh.getMaxRows());
+  sh.setRowHeights(1, sh.getMaxRows(), 21);
+  sh.setHiddenGridlines(true);
+  sh.setTabColor('#ad1457');
+  sh.setColumnWidths(1, NCOL, 110);
+  sh.setColumnWidth(1, 200);
+  sh.setColumnWidth(NCOL, 330);
+  sh.getRange(1, 1, 450, NCOL).setFontFamily('Roboto').setFontSize(10).setVerticalAlignment('middle').setBackground('#ffffff');
+  const band = (row, text, bg, fg, size, height) => {
+    sh.getRange(row, 1, 1, NCOL).merge().setValue(text).setBackground(bg).setFontColor(fg).setFontWeight('bold').setFontSize(size)
+      .setHorizontalAlignment('left').setVerticalAlignment('middle');
+    sh.setRowHeight(row, height);
+  };
+  const v = x => x == null ? '' : x;
+  const r2 = x => x == null ? '' : Math.round(x * 100) / 100;
+  const G = '#1b5e20', R = '#b71c1c', GREY = '#37474f';
+  const dqCol = d => d == null ? GREY : (d < -1 ? R : (d > 1 ? G : GREY));
+  const range = '1 to ' + ctx.fmt(ctx.reportDate, 'd MMM');
+
+  band(1, '  LEAD FREQUENCY DASHBOARD  |  THE SAME PHONE NUMBER COMING FOR DIFFERENT BRANDS, MAPPED WITH LEAD QUALITY', '#ad1457', '#ffffff', 20, 48);
+  band(2, '  MTD: ' + range + ' (' + ctx.days + ' days)   |   Report date: ' + ctx.fmt(ctx.reportDate, 'dd-MMM-yyyy') + '   |   Refreshed: ' + ctx.fmt(new Date(), 'dd-MMM-yyyy HH:mm') +
+          '   |   Source: Daily Brand-Wise TAT Source Sheet (phone number = last 10 digits of the lead id)   |   Quality = Status in the Quality list', '#c2185b', '#fce4ec', 10, 26);
+  sh.setRowHeight(3, 10);
+
+  // ---- tiles
+  band(4, '  THE BIG PICTURE  -  Lead Frequency = number of different brands one phone number came for; repeat lead = 2 or more brands', '#fce4ec', '#880e4f', 12, 28);
+  const ftdPct = an.ftdUniq > 0 ? an.ftdMulti * 100 / an.ftdUniq : null;
+  const tiles = [
+    { l: 'UNIQUE LEADS (PHONE NO.)', v: A.uniq, f: '#,##0', s: 'MTD, each phone number counted once', bg: '#1976d2', c: '#0d47a1' },
+    { l: 'REPEAT LEADS (2+ BRANDS)', v: A.multi, f: '#,##0', s: 'Came for 2 or more brands', bg: '#ad1457', c: '#880e4f' },
+    { l: 'REPEAT %', v: A.pct, f: '0.0"%"', s: 'Repeat leads / unique leads', bg: '#c2185b', c: '#880e4f' },
+    { l: 'AVG BRANDS PER LEAD', v: A.avg, f: '0.00', s: 'Lead-brand entries: ' + inr_(A.units), bg: '#6a1b9a', c: '#4a148c' },
+    { l: 'QUALITY % (ALL LEADS)', v: A.qp, f: '0.0"%"', s: 'Quality leads x 100 / lead-brand entries', bg: '#0097a7', c: '#006064' },
+    { l: 'QUALITY %: SINGLE BRAND', v: A.q1p, f: '0.0"%"', s: 'Leads that came for one brand only', bg: '#26a69a', c: '#00695c' },
+    { l: 'QUALITY %: REPEAT LEADS', v: A.qmp, f: '0.0"%"', s: A.dq == null ? '-' : (A.dq >= 0 ? '+' : '') + p1_(A.dq) + ' pts vs single-brand', bg: '#00695c', c: dqCol(A.dq) },
+    { l: 'FTD REPEAT LEADS', v: an.ftdMulti, f: '#,##0', s: 'of ' + inr_(an.ftdUniq) + ' unique today' + (ftdPct == null ? '' : ' (' + p1_(ftdPct) + '%)'), bg: '#e65100', c: '#bf360c' }
+  ];
+  tiles.forEach((k, i) => {
+    const c = 1 + i * 2;
+    sh.getRange(5, c, 1, 2).merge().setValue(k.l).setBackground(k.bg).setFontColor('#ffffff').setFontWeight('bold').setFontSize(9).setHorizontalAlignment('center');
+    sh.getRange(6, c, 1, 2).merge().setValue(k.v == null ? '-' : k.v).setNumberFormat(k.f).setBackground('#fafafa').setFontSize(22).setFontWeight('bold').setFontColor(k.c).setHorizontalAlignment('center');
+    sh.getRange(7, c, 1, 2).merge().setValue(k.s).setBackground('#fafafa').setFontSize(9).setFontColor('#546e7a').setHorizontalAlignment('center');
+    sh.getRange(5, c, 3, 2).setBorder(true, true, true, true, false, false, '#cfd8dc', SOLID);
+  });
+  sh.setRowHeight(5, 24); sh.setRowHeight(6, 46); sh.setRowHeight(7, 24); sh.setRowHeight(8, 10);
+
+  // ---- insights
+  band(9, '  KEY INSIGHTS AT A GLANCE', '#fff8e1', '#e65100', 12, 28);
+  const ins = V.insights.slice(0, 12);
+  ins.forEach((it, i) => {
+    sh.getRange(10 + i, 1, 1, NCOL).merge().setValue('  ' + it.t).setFontColor(it.c).setWrap(true).setHorizontalAlignment('left').setBackground(i % 2 ? '#ffffff' : '#fafafa');
+    sh.setRowHeight(10 + i, 32);
+  });
+  const CH_TOP = 10 + ins.length + 1;
+  sh.setRowHeight(CH_TOP - 1, 10);
+  band(CH_TOP, '  CHARTS', '#e8eaf6', '#283593', 12, 28);
+  const CH1 = CH_TOP + 1, CH2 = CH1 + 19, CH3 = CH2 + 19, CH4 = CH3 + 19;
+  const TABLES_TOP = CH4 + 19 + 1;
+
+  // ---- tables (the charts read these)
+  const tbl = (startRow, title, bg, hdrCells, rows, fmts, leftCols) => {
+    band(startRow, '  ' + title, bg, '#ffffff', 12, 30);
+    const h = startRow + 1, n = rows.length;
+    sh.getRange(h, 1, 1, hdrCells.length).setValues([hdrCells]).setBackground('#37474f').setFontColor('#ffffff').setFontWeight('bold').setHorizontalAlignment('center').setWrap(true);
+    sh.getRange(h, 1).setHorizontalAlignment('left');
+    sh.setRowHeight(h, 44);
+    if (n) {
+      sh.getRange(h + 1, 1, n, hdrCells.length).setValues(rows).setBorder(true, true, true, true, true, true, '#cfd8dc', SOLID);
+      (fmts || []).forEach((f, j) => { if (f) sh.getRange(h + 1, j + 1, n, 1).setNumberFormat(f); });
+      sh.getRange(h + 1, 1, n, 1).setFontWeight('bold').setFontColor('#880e4f').setHorizontalAlignment('left').setWrap(true);
+      sh.getRange(h + 1, 2, n, hdrCells.length - 1).setHorizontalAlignment('center');
+      (leftCols || []).forEach(c => sh.getRange(h + 1, c, n, 1).setHorizontalAlignment('left'));
+      for (let i = 0; i < n; i++) if (i % 2) sh.getRange(h + 1 + i, 1, 1, hdrCells.length).setBackground('#fdf3f7');
+      sh.setRowHeights(h + 1, n, 24);
+    } else {
+      sh.getRange(h + 1, 1).setValue('No data').setFontStyle('italic').setFontColor('#78909c');
+    }
+    return { hdrRow: h, first: h + 1, n: n, next: h + Math.max(n, 1) + 3 };
+  };
+  const colorDq = (t, col, list) => { if (t.n) sh.getRange(t.first, col, t.n, 1).setFontColors(list.map(x => [dqCol(x.dq)])).setFontWeight('bold'); };
+
+  const PCT = '0.0"%"', INT = '#,##0', DQF = '+0.0;-0.0;0.0';
+  const t1 = tbl(TABLES_TOP, 'BRAND-WISE  |  LEAD FREQUENCY MAPPED WITH LEAD QUALITY  (most repeat leads at the top)', '#ad1457',
+    ['Brand', 'Unique leads', 'One brand only', 'Repeat leads (2+ brands)', 'Repeat %', '2 brands', '3 brands', '4+ brands', 'Avg brands / lead', 'Quality % (all)', 'Quality % (single brand)', 'Quality % (repeat leads)',
+     'Quality diff: repeat - single (pts)', 'FTD unique leads', 'FTD repeat leads', 'Also came for (top 3 brands)'],
+    V.brands.map(a => [a.name, a.uniq, a.n1, a.multi, v(a.pct), a.n2, a.n3, a.n4, r2(a.avg), v(a.qp), v(a.q1p), v(a.qmp), r2(a.dq), a.fU, a.fM,
+                       a.top.slice(0, 3).map(p => p.name + ' (' + inr_(p.n) + ')').join(', ')]),
+    [null, INT, INT, INT, PCT, INT, INT, INT, '0.00', PCT, PCT, PCT, DQF, INT, INT, null], [16]);
+  colorDq(t1, 13, V.brands);
+  const t2 = tbl(t1.next, 'SALES LEADER-WISE  |  LEAD FREQUENCY MAPPED WITH LEAD QUALITY  (most repeat leads at the top; a phone number counts once per leader)', '#6a1b9a',
+    ['Sales Leader', 'Unique leads', 'One brand only', 'Repeat leads (2+ brands)', 'Repeat %', 'Avg brands / lead', 'Quality % (all)', 'Quality % (single brand)', 'Quality % (repeat leads)', 'Quality diff: repeat - single (pts)', 'Reading'],
+    V.leaders.map(a => [a.name, a.uniq, a.n1, a.multi, v(a.pct), r2(a.avg), v(a.qp), v(a.q1p), v(a.qmp), r2(a.dq),
+                        a.dq == null ? 'Too few repeat leads to compare' : (a.dq < -1 ? 'Repeat leads are weaker' : (a.dq > 1 ? 'Repeat leads are stronger' : 'Repeat leads are on par'))]),
+    [null, INT, INT, INT, PCT, '0.00', PCT, PCT, PCT, DQF, null], [11]);
+  colorDq(t2, 10, V.leaders);
+  const t3 = tbl(t2.next, 'LEAD FREQUENCY BANDS  |  Quality % by the number of brands a lead came for', '#00695c',
+    ['Brands the lead came for', 'Lead-brand entries', 'Share %', 'Quality leads', 'Quality %'],
+    V.bands.map(b => [b.label, b.n, v(b.share), b.qp == null ? '' : b.q, v(b.qp)]), [null, INT, PCT, INT, PCT]);
+  const t4 = tbl(t3.next, 'DAILY TREND (MTD)  |  repeat share and Quality % by day the lead was created', '#e65100',
+    ['Day', 'Unique leads', 'Repeat leads', 'Repeat %', 'Quality % (all)', 'Quality % (repeat leads)'],
+    V.days.map(d => [d.label, d.uniq, d.multi, v(d.pct), v(d.qp), v(d.qmp)]), [null, INT, INT, PCT, PCT, PCT]);
+  const t5 = tbl(t4.next, 'MOST SHARED AUDIENCES  |  top brand pairs (leads that came for both brands)', '#1565c0',
+    ['Brand pair', 'Leads in both', "% of first brand's unique leads", "First brand's unique leads"],
+    V.pairs.slice(0, 15).map(p => [p.a + ' + ' + p.b, p.n, v(p.share), p.aUniq]), [null, INT, PCT, INT]);
+
+  // ---- brand x brand matrix (row brand's leads that also came for the column brand), shaded by size
+  const mb = V.mBrands, mn = mb.length;
+  band(t5.next, '  BRAND x BRAND MATRIX  |  leads of the row brand that also came for the column brand (darker = more)', '#455a64', '#ffffff', 12, 30);
+  const mh = t5.next + 1;
+  let mEnd = mh + 1;
+  if (mn) {
+    sh.getRange(mh, 1, 1, mn + 1).setValues([['Row brand  \\  also came for'].concat(mb.map(b => b.name))]).setBackground('#37474f').setFontColor('#ffffff').setFontWeight('bold').setHorizontalAlignment('center').setWrap(true);
+    sh.getRange(mh, 1).setHorizontalAlignment('left');
+    sh.setRowHeight(mh, 44);
+    let mx = 1;
+    V.matrix.forEach(r => r.forEach(x => { if (x != null && x > mx) mx = x; }));
+    const heat = n => {
+      const t = Math.min(1, n / mx), mix = (a, b) => Math.round(a + (b - a) * t);
+      return '#' + [mix(255, 173), mix(255, 20), mix(255, 87)].map(c => ('0' + c.toString(16)).slice(-2)).join('');
+    };
+    sh.getRange(mh + 1, 1, mn, mn + 1).setValues(V.matrix.map((r, i) => [mb[i].name].concat(r.map(x => x == null ? '-' : (x === 0 ? '' : x)))))
+      .setBorder(true, true, true, true, true, true, '#cfd8dc', SOLID).setHorizontalAlignment('center');
+    sh.getRange(mh + 1, 2, mn, mn).setBackgrounds(V.matrix.map(r => r.map(x => x == null ? '#eceff1' : (x === 0 ? '#ffffff' : heat(x)))))
+      .setNumberFormat('#,##0');
+    sh.getRange(mh + 1, 1, mn, 1).setFontWeight('bold').setFontColor('#880e4f').setHorizontalAlignment('left');
+    sh.setRowHeights(mh + 1, mn, 24);
+    mEnd = mh + mn + 1;
+  } else {
+    sh.getRange(mh, 1).setValue('No brand pair found').setFontStyle('italic').setFontColor('#78909c');
+  }
+  const t6 = tbl(mEnd + 1, 'SALES LEADER x BRAND  |  biggest repeat-lead pools (a phone number counts once per leader and brand)', '#00838f',
+    ['Sales Leader | Brand', 'Unique leads', 'Repeat leads (2+ brands)', 'Repeat %', 'Quality % (all)', 'Quality % (single brand)', 'Quality % (repeat leads)', 'Quality diff (pts)'],
+    V.lb.filter(x => x.multi > 0).slice(0, 25).map(x => [x.leader + ' | ' + x.brand, x.uniq, x.multi, v(x.pct), v(x.qp), v(x.q1p), v(x.qmp), r2(x.dq)]),
+    [null, INT, INT, PCT, PCT, PCT, PCT, DQF]);
+  colorDq(t6, 8, V.lb.filter(x => x.multi > 0).slice(0, 25));
+  sh.getRange(t6.next, 1).setValue('Notes: Lead Frequency of a lead = number of different brands the same phone number (last 10 digits of the TAT Source Sheet lead id) came for; a repeat lead has 2 or more. A repeat lead is counted under each of its brands in the brand table, so brand rows add up to more than the unique total; the leader table counts a phone number once per leader. ' +
+    'Quality % = Quality leads x 100 / leads, where a lead is Quality if its Status is in the Quality list (TAT Source Sheet). All lead sources are included; leads without a phone number are not counted. The Lead Frequency column on the Leader / FTD / Brand Performance tabs counts the same leads per Leader x Brand x Lead Source.')
+    .setFontStyle('italic').setFontColor('#78909c');
+
+  // ---- charts
+  const addChart = (type, title, ranges, row, col, colors, extra) => {
+    let b = sh.newChart().setChartType(type);
+    ranges.forEach(rg => { b = b.addRange(rg); });
+    b = b.setNumHeaders(1).setPosition(row, col, 0, 0).setOption('title', title).setOption('width', 876).setOption('height', 380)
+         .setOption('legend', { position: 'top' }).setOption('colors', colors).setOption('titleTextStyle', { fontSize: 14, bold: true });
+    if (extra) Object.keys(extra).forEach(k => { b = b.setOption(k, extra[k]); });
+    sh.insertChart(b.build());
+  };
+  const col = (t, c) => sh.getRange(t.hdrRow, c, t.n + 1, 1);
+  const SINGLE = '#90a4ae', REPEAT = '#ad1457', QS = '#26a69a';
+  if (t1.n > 0) {
+    addChart(Charts.ChartType.COLUMN, 'Brand: one-brand leads vs repeat leads (2+ brands)', [col(t1, 1), col(t1, 3), col(t1, 4)], CH1, 1, [SINGLE, REPEAT], { isStacked: true });
+    addChart(Charts.ChartType.COLUMN, 'Brand: Quality % of single-brand leads vs repeat leads', [col(t1, 1), col(t1, 11), col(t1, 12)], CH1, 9, [QS, REPEAT]);
+    addChart(Charts.ChartType.BAR, 'Brand: repeat % (share of unique leads that came for 2+ brands)', [col(t1, 1), col(t1, 5)], CH4, 9, [REPEAT], { reverseCategories: true, legend: { position: 'none' } });
+  }
+  if (t2.n > 0) {
+    addChart(Charts.ChartType.BAR, 'Sales Leader: one-brand leads vs repeat leads (2+ brands)', [col(t2, 1), col(t2, 3), col(t2, 4)], CH2, 1, [SINGLE, REPEAT], { isStacked: true, reverseCategories: true });
+    addChart(Charts.ChartType.COLUMN, 'Sales Leader: Quality % of single-brand leads vs repeat leads', [col(t2, 1), col(t2, 8), col(t2, 9)], CH2, 9, [QS, REPEAT]);
+  }
+  if (t3.n > 0) {
+    addChart(Charts.ChartType.COLUMN, 'Quality % by Lead Frequency (number of brands a lead came for)', [col(t3, 1), col(t3, 5)], CH3, 1, [REPEAT], { legend: { position: 'none' } });
+    addChart(Charts.ChartType.PIE, 'Share of lead-brand entries by Lead Frequency', [col(t3, 1), col(t3, 2)], CH3, 9, ['#90a4ae', '#f48fb1', '#ad1457', '#6a1b9a'], { pieHole: 0.4, legend: { position: 'right' } });
+  }
+  if (t4.n > 1) addChart(Charts.ChartType.LINE, 'Daily trend: repeat % and Quality %', [col(t4, 1), col(t4, 4), col(t4, 5)], CH4, 1, [REPEAT, QS], { curveType: 'function' });
+}
+
 /** Renames old tabs (CFG.RENAME_TABS) so the existing tab, its position and its tab colour are kept. Does nothing if the new name already exists. */
 function renameOldTabs_(out) {
   Object.keys(CFG.RENAME_TABS).forEach(oldName => {
@@ -1460,10 +1802,10 @@ function removeOldTabs_(out) {
   });
 }
 
-/** Tab order: Leader Performance, FTD Performance, Master Dashboard, Brand Performance (any other tab stays after them). */
+/** Tab order: Leader Performance, FTD Performance, Master Dashboard, Brand Performance, Lead Frequency Dashboard (any other tab stays after them). */
 function orderTabs_(out) {
   removeOldTabs_(out);
-  [CFG.OUT_TAB, CFG.FTD_TAB, CFG.DASH_TAB, CFG.BRAND_TAB].forEach((name, i) => {
+  [CFG.OUT_TAB, CFG.FTD_TAB, CFG.DASH_TAB, CFG.BRAND_TAB, CFG.LF_TAB].forEach((name, i) => {
     const s = out.getSheetByName(name);
     if (s) { out.setActiveSheet(s); out.moveActiveSheet(i + 1); }
   });
@@ -2499,7 +2841,7 @@ function mtmInsights_(V, set, TATMIN, brandOver, salesB, lqB) {
 /** Puts the two MTM tabs right after the Leader Performance tabs; does not touch those tabs. */
 function mtmOrderTabs_(out) {
   const a = out.getSheetByName(MTM.TAB), b = out.getSheetByName(MTM.DASH_TAB);
-  const base = [CFG.OUT_TAB, CFG.FTD_TAB, CFG.DASH_TAB, CFG.BRAND_TAB].filter(n => out.getSheetByName(n)).length;
+  const base = [CFG.OUT_TAB, CFG.FTD_TAB, CFG.DASH_TAB, CFG.BRAND_TAB, CFG.LF_TAB].filter(n => out.getSheetByName(n)).length;
   if (a) { out.setActiveSheet(a); out.moveActiveSheet(base + 1); }
   if (b) { out.setActiveSheet(b); out.moveActiveSheet(base + 2); }
   if (b) out.setActiveSheet(b);
