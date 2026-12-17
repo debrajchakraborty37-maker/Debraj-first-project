@@ -18,6 +18,7 @@ Menu **Performance**: Refresh data, Refresh Brand Performance, Refresh MTM-Trend
 - A brand with Meta spend but **no requirement this month** is split across its rows by CRM lead share (then equally), so its spend is never dropped. A tie-out check ("Meta spend and leads of every brand are in the table") turns red if any brand's EBG spend still cannot be placed.
 - Brand rules: the two Daewoo brands (Aryan and ShootOrder) are never merged. One Meta ad account is shared by two brands and is split with the Master's Manual_Spend entry.
 - `REMOVE_TABS` deletes an old tab on refresh only if its cell A1 reads "Sales Leader Name" (used for the leftover old copy `Sheet2`).
+- Lead Frequency (column M of Leader, FTD and Brand Performance): leads of the row that were also generated for another brand. A lead = same e-mail or same phone (last 10 digits) in the Master CRM_Dump, found by header name (`CFG.LEAD_ID_HEADERS`, or any header with e-mail / phone / mobile except the assignee). The check blocks moved from column N to O. Blank if CRM_Dump has no such column (it had none on 17 Dec 2026).
 - Red alerts on Leader Performance: CRM leads bold red when below the Lead Target; Meta Spent bold red when above the Budget.
 
 ### Send Email report (design decisions)

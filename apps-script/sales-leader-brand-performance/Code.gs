@@ -56,6 +56,7 @@ const CFG = {
                                // false = repeat the full brand figure on every leader-brand pair
   ALLOCATE_BASIS: 'REQUEST',   // how to split: 'REQUEST' = share of requested leads/day
                                //               'CRM'     = share of actual CRM leads
+  LEAD_ID_HEADERS: [],         // Lead Frequency: CRM_Dump column headers that hold the lead's e-mail / phone. [] = find them automatically (headers containing e-mail, phone or mobile)
   CRM_RED_RULE: 'TARGET',      // CRM shown red when below: 'TARGET' = Lead Target | 'META' = Meta leads
   LEADER_ONCE: true,           // true = show each leader name once; false = repeat on every row
   EMAIL_TO:   'PASTE_RECIPIENT_EMAIL',   // "Send Email" button: who receives the report (add more with commas: 'a@x.com, b@x.com')
@@ -79,9 +80,9 @@ const PERIODS = {
 
 const SOURCES = ['Facebook', 'Whatsapp Cloud API', 'Website', 'Other'];
 
-// Layout of the period tabs: main table = columns A:L (12 columns); the check blocks start at column N.
-const NC = 12;
-const SC = 14;
+// Layout of the period tabs: main table = columns A:M (13 columns, M = Lead Frequency); the check blocks start at column O.
+const NC = 13;
+const SC = 15;
 const INFO_ROWS = 26, KEY_ROW = 28, CHK_TITLE = 30, CHK_HEAD = 31, CHK_DATA = 32;
 
 // Safety net so the two Daewoo brands can never be merged or mixed up.
@@ -114,7 +115,7 @@ function zeroSrc_() {
 
 function newPair_(leader, brand) {
   return { leader, brand, target: 0, perDay: 0, monthlyBudget: 0, crm: 0, quality: 0,
-           src: zeroSrc_(), qsrc: zeroSrc_() };
+           src: zeroSrc_(), qsrc: zeroSrc_(), fsrc: zeroSrc_() };
 }
 
 function canonSource_(v) {
@@ -161,6 +162,7 @@ function refreshPerformance() {
   writePeriod_(out, brandView_(mtd));                   // Brand Performance: same data as Leader Performance, brand first
   buildDashboard_(out, ctx, mtd, ftd);
   orderTabs_(out);
+  if (!ctx.leadFreq.ok) out.toast('Lead Frequency is empty: the Master CRM_Dump has no lead e-mail / phone column (see CFG.LEAD_ID_HEADERS).', 'Performance', 10);
   out.toast('Refreshed: Master Dashboard, Leader Performance (MTD, ' + mtd.rows.length + ' rows), FTD Performance (' +
             ftd.rows.length + ' rows) and Brand Performance.', 'Performance', 6);
 }
@@ -186,7 +188,7 @@ function brandView_(R) {
     const x = R.rows[a], y = R.rows[b];
     return x[1].localeCompare(y[1]) || x[0].localeCompare(y[0]) || (SOURCES.indexOf(x[6]) - SOURCES.indexOf(y[6]));
   });
-  const swap = r => [r[1], r[0], r[2], r[3], r[5], r[4], r[6], r[7], r[8], r[9], r[10], r[11]];
+  const swap = r => [r[1], r[0], r[2], r[3], r[5], r[4], r[6], r[7], r[8], r[9], r[10], r[11], r[12]];
   return Object.assign({}, R, {
     P: Object.assign({}, R.P, { tab: CFG.BRAND_TAB, color: '#00897b' }),
     rows: order.map(i => swap(R.rows[i])),
@@ -484,6 +486,8 @@ function loadContext_() {
     pl     = master.getSheetByName('Prep_Leads').getRange(2, 1, nRows, 10).getValues();
   }
 
+  const leadFreq = leadFrequency_(crmSheet, nRows, pl, hidden);
+
   // Manual_Spend: A brand, B FTD date, C FTD leads, D FTD CPL, E MTD date, F MTD leads, G MTD CPL
   const manualRows = master.getSheetByName('Manual_Spend').getRange('A2:G60').getValues();
 
@@ -494,12 +498,62 @@ function loadContext_() {
     master: master, ebgBook: SpreadsheetApp.openById(CFG.EBG_ID), fmt: fmt,
     reportDate: reportDate, days: days, divisor: divisor, hidden: hidden,
     acctBrand: acctBrand, acctNames: acctNames, sharedAcc: sharedAcc, sharedBrands: sharedBrands, sharedDef: sharedDef,
-    prep: prep, nRows: nRows, stCol: stCol, srcCol: srcCol, pl: pl, manualRows: manualRows,
+    leadFreq: leadFreq, prep: prep, nRows: nRows, stCol: stCol, srcCol: srcCol, pl: pl, manualRows: manualRows,
     ydayOk: fmt(reportDate, 'yyyy-MM-dd') === yesterday,
     exLead: new Set(CFG.EXCLUDE_LEADERS.map(norm_)),
     incSrc: new Set(CFG.CRM_SOURCES.map(norm_)),
     qualSet: new Set(CFG.QUALITY_STATUSES.map(normStatus_))
   };
+}
+
+/**
+ * Lead Frequency helper. A lead is identified by its e-mail address or phone number (CRM_Dump columns found by header name:
+ * CFG.LEAD_ID_HEADERS, or any header containing e-mail / phone / mobile, except the assignee's). For every CRM_Dump row it returns how many
+ * DIFFERENT report brands that lead (same e-mail or same phone) was generated for in the whole CRM_Dump. count[i] is row-aligned with CRM_Dump.
+ * ok = false when the CRM_Dump has no such column.
+ */
+function leadFrequency_(crmSheet, nRows, pl, hidden) {
+  const none = { ok: false, cols: [], count: [] };
+  if (nRows < 1) return none;
+  const head = crmSheet.getRange(1, 1, 1, crmSheet.getLastColumn()).getValues()[0].map(norm_);
+  const want = CFG.LEAD_ID_HEADERS.map(norm_);
+  const cols = [];
+  head.forEach((h, i) => {
+    if (!h) return;
+    if (want.length ? want.indexOf(h) >= 0 : (/e-?mail|phone|mobile/.test(h) && h.indexOf('assignee') < 0)) cols.push(i);
+  });
+  if (!cols.length) return none;
+  const data = cols.map(c => crmSheet.getRange(2, c + 1, nRows, 1).getValues());
+  const keysOf = i => {
+    const ks = [];
+    data.forEach(d => {
+      const s = clean_(d[i][0]);
+      if (!s) return;
+      if (s.indexOf('@') >= 0) ks.push('e:' + s.toLowerCase());
+      else { const dg = s.replace(/\D/g, ''); if (dg.length >= 10) ks.push('p:' + dg.slice(-10)); }   // last 10 digits: +91 / 0 prefixes do not matter
+    });
+    return ks;
+  };
+  // A lead can show up with its e-mail on one row and its phone on another: keys that appear together on a row are joined (union-find),
+  // so every row of the same person ends in the same group.
+  const parent = {};
+  const find = k => { while (parent[k] !== k) { parent[k] = parent[parent[k]]; k = parent[k]; } return k; };
+  const rowKeys = [];
+  for (let i = 0; i < nRows; i++) {
+    const ks = keysOf(i);
+    rowKeys.push(ks);
+    ks.forEach(k => { if (!(k in parent)) parent[k] = k; });
+    for (let j = 1; j < ks.length; j++) parent[find(ks[j])] = find(ks[0]);
+  }
+  const seen = {};                                                   // group -> brands the lead was generated for
+  for (let i = 0; i < nRows; i++) {
+    if (!rowKeys[i].length) continue;
+    const b0 = clean_(pl[i][0]), b = b0 ? norm_(BRAND_FIX[norm_(b0)] || b0) : '';
+    if (!b || hidden.has(b)) continue;
+    (seen[find(rowKeys[i][0])] = seen[find(rowKeys[i][0])] || {})[b] = true;
+  }
+  const count = rowKeys.map(ks => ks.length ? Object.keys(seen[find(ks[0])] || {}).length : 0);
+  return { ok: true, cols: cols.map(c => head[c]), count: count };
 }
 
 /* ------------------------------ one period (MTD or FTD) ------------------------------ */
@@ -553,6 +607,7 @@ function computePeriod_(ctx, P) {
     const p = pairMap[key];
     p.src[s]++;
     p.crm++;
+    if (ctx.leadFreq.ok && ctx.leadFreq.count[i] > 1) p.fsrc[s]++;      // this lead was also generated for another brand
     if (qualSet.has(normStatus_(ctx.stCol[i][0]))) { p.qsrc[s]++; p.quality++; }
   }
   const pairs = Object.keys(pairMap).map(k => pairMap[k]);
@@ -671,7 +726,7 @@ function computePeriod_(ctx, P) {
     return { leader: p.leader, brand: p.brand, target: p.target,
              budget: p.monthlyBudget * budgetMult,
              metaLeads: m.leads * share, metaSpend: m.spend * share,
-             crm: p.crm, quality: p.quality, src: p.src, qsrc: p.qsrc };
+             crm: p.crm, quality: p.quality, src: p.src, qsrc: p.qsrc, fsrc: p.fsrc };
   });
 
   // Whole-number Meta leads: round each pair's share, keeping each brand's total exact
@@ -694,7 +749,8 @@ function computePeriod_(ctx, P) {
   // ---- Expand to one row per Leader x Brand x counted Lead Source
   //      Target, Budget and Meta numbers appear once per pair (first row); CRM and Quality are exact per source.
   //      Row layout: 0 leader, 1 brand, 2 target, 3 budget, 4 leader, 5 brand, 6 source,
-  //                  7 META leads, 8 CRM leads, 9 quality leads, 10 qualified lead %, 11 META spent
+  //                  7 META leads, 8 CRM leads, 9 quality leads, 10 qualified lead %, 11 META spent,
+  //                  12 Lead Frequency (leads of this row also generated for another brand)
   const rows = [], rowInfo = [];
   pairRows.forEach(p => {
     const active = SOURCES.filter(s => p.src[s] > 0);
@@ -709,7 +765,8 @@ function computePeriod_(ctx, P) {
                  crmN,
                  qualN,
                  crmN > 0 ? qualN * 100 / crmN : '',      // Qualified Lead % = Quality x 100 / CRM
-                 first ? p.metaSpend : '']);
+                 first ? p.metaSpend : '',
+                 ctx.leadFreq.ok ? (s === '-' ? 0 : p.fsrc[s]) : '']);
       rowInfo.push({ first, target: p.target, budget: p.budget, meta: p.metaLeads, spend: p.metaSpend, crm: p.crm });
     });
   });
@@ -720,7 +777,7 @@ function computePeriod_(ctx, P) {
     crmByBrand[bk] = (crmByBrand[bk] || 0) + (Number(r[8]) || 0);
     shownByLeader[lk] = (shownByLeader[lk] || 0) + (Number(r[8]) || 0);
   });
-  const totals = { target: sum(2), budget: sum(3), meta: sum(7), crm: sum(8), quality: sum(9), spend: sum(11) };
+  const totals = { target: sum(2), budget: sum(3), meta: sum(7), crm: sum(8), quality: sum(9), spend: sum(11), freq: sum(12) };
   const totalQualPct = totals.crm > 0 ? totals.quality * 100 / totals.crm : '';
 
   // ---- Leader check: counted CRM leads vs the Master's Leader wise tab (column E)
@@ -808,7 +865,7 @@ function computePeriod_(ctx, P) {
       detail: 'Spend Rs ' + inr_(totals.spend) + ' in table vs Rs ' + inr_(usedSpendAll) + ' used; leads ' + inr_(totals.meta) + ' vs ' + inr_(usedLeadsAll) }
   ];
 
-  return { P: P, rows: rows, rowInfo: rowInfo, pairRows: pairRows, totals: totals, totalQualPct: totalQualPct,
+  return { freqOk: ctx.leadFreq.ok, P: P, rows: rows, rowInfo: rowInfo, pairRows: pairRows, totals: totals, totalQualPct: totalQualPct,
            info: info, chk: chk, ldr: ldr, checks: checks, srcTotals: srcTotals, allCounted: allCounted,
            masterTotal: masterTotal, days: days, reportDate: reportDate };
 }
@@ -825,7 +882,7 @@ function writePeriod_(out, R) {
   const header = [lead[0], lead[1], 'Lead Target (' + L + ')', 'Budget (' + L + ')',
                   lead[0], lead[1], 'Lead Source',
                   'Lead Achieved: META (' + L + ')', 'Lead Achieved: CRM (' + L + ')', 'Number of Quality Leads',
-                  'Qualified Lead %', 'META Spent (' + L + ')'];
+                  'Qualified Lead %', 'META Spent (' + L + ')', 'Lead Frequency'];
   const n = rows.length;
   sh.getRange(1, 1, 1, NC).setValues([header]).setFontWeight('bold').setBackground('#e8eaed');
 
@@ -839,12 +896,13 @@ function writePeriod_(out, R) {
 
   const T = R.totals;
   sh.getRange(n + 2, 1, 1, NC)
-    .setValues([['TOTAL', '', T.target, T.budget, '', '', '', T.meta, T.crm, T.quality, R.totalQualPct, T.spend]])
+    .setValues([['TOTAL', '', T.target, T.budget, '', '', '', T.meta, T.crm, T.quality, R.totalQualPct, T.spend, R.freqOk ? T.freq : '']])
     .setFontWeight('bold').setBackground('#f1f3f4');
   sh.getRange(2, 3, n + 1, 2).setNumberFormat('#,##0');
   sh.getRange(2, 8, n + 1, 3).setNumberFormat('#,##0');
   sh.getRange(2, 11, n + 1, 1).setNumberFormat('0.0"%"');       // value is already x100
   sh.getRange(2, 12, n + 1, 1).setNumberFormat('#,##0.00');
+  sh.getRange(2, 13, n + 1, 1).setNumberFormat('#,##0');
   sh.setFrozenRows(1);
 
   // Totals check block (N:O)
@@ -894,7 +952,7 @@ function applyStyle_(sh, R, lay) {
   sh.getRange(1, 1, lastRow, SC + 11).setFontFamily('Roboto').setFontSize(10).setVerticalAlignment('middle');
 
   // Column widths and row heights
-  [150, 190, 120, 120, 150, 190, 170, 150, 150, 150, 130, 150, 30, 300, 260].forEach((w, i) => sh.setColumnWidth(i + 1, w));
+  [150, 190, 120, 120, 150, 190, 170, 150, 150, 150, 130, 150, 130, 30, 300, 260].forEach((w, i) => sh.setColumnWidth(i + 1, w));
   sh.setColumnWidths(SC + 2, 9, 150);   // P:X
   sh.setColumnWidth(SC + 11, 340);      // Y
   sh.setRowHeight(1, 42);
@@ -902,7 +960,7 @@ function applyStyle_(sh, R, lay) {
 
   // Colour-coded header blocks
   [['A1:B1', '#0d47a1'], ['C1:D1', '#1976d2'], ['E1:F1', '#00695c'], ['G1', '#455a64'],
-   ['H1', '#ef6c00'], ['I1', '#2e7d32'], ['J1', '#0097a7'], ['K1', '#26a69a'], ['L1', '#6a1b9a']].forEach(([a, c]) =>
+   ['H1', '#ef6c00'], ['I1', '#2e7d32'], ['J1', '#0097a7'], ['K1', '#26a69a'], ['L1', '#6a1b9a'], ['M1', '#ad1457']].forEach(([a, c]) =>
     sh.getRange(a).setBackground(c).setFontColor('#ffffff').setFontWeight('bold')
       .setFontSize(11).setHorizontalAlignment('center').setWrap(true));
 
@@ -923,7 +981,8 @@ function applyStyle_(sh, R, lay) {
     sh.getRange(2, 1, n, 1).setFontWeight('bold').setFontSize(11).setFontColor('#0d47a1');
     sh.getRange(2, 5, n, 1).setFontWeight('bold').setFontSize(11).setFontColor('#00695c');
     sh.getRange(2, 3, n, 2).setHorizontalAlignment('right');
-    sh.getRange(2, 8, n, 5).setHorizontalAlignment('right');
+    sh.getRange(2, 8, n, 6).setHorizontalAlignment('right');
+    sh.getRange(2, 13, n, 1).setFontColor('#ad1457').setFontWeight('bold');
 
     // Lead Source colours
     const srcColor = { 'Facebook': '#1565c0', 'Whatsapp Cloud API': '#2e7d32', 'Website': '#6a1b9a', 'Other': '#757575', '-': '#9e9e9e' };
@@ -964,7 +1023,7 @@ function applyStyle_(sh, R, lay) {
   const tr = n + 2, T = R.totals;
   sh.getRange(tr, 1, 1, NC).setBackground('#0d47a1').setFontColor('#ffffff').setFontWeight('bold').setFontSize(11);
   sh.getRange(tr, 3, 1, 2).setHorizontalAlignment('right');
-  sh.getRange(tr, 8, 1, 5).setHorizontalAlignment('right');
+  sh.getRange(tr, 8, 1, 6).setHorizontalAlignment('right');
   const totRef = CFG.CRM_RED_RULE === 'META' ? T.meta : T.target;
   if (totRef > 0 && T.crm < totRef) sh.getRange(tr, 9).setFontColor('#ff8a80');
   if (T.spend > T.budget + 0.5) sh.getRange(tr, 12).setFontColor('#ff8a80');
@@ -986,7 +1045,7 @@ function applyStyle_(sh, R, lay) {
   sh.getRange(23, SC, 1, 2).setBackground(gd === 0 ? '#c8e6c9' : '#ffcdd2');
   sh.getRange(INFO_ROWS, SC, 1, 2).setBackground(R.info[INFO_ROWS - 1][1] === 'OK' ? '#c8e6c9' : '#ffcdd2');
   sh.getRange(KEY_ROW, SC)
-    .setValue('Colour key: CRM leads in bold red = below target; Meta Spent in bold red = over Budget; Lead Achieved META: green = at/above target, orange = 50-99%, red = below 50%. Qualified Lead % = Number of Quality Leads x 100 / CRM leads. Target, Budget and Meta show once per leader-brand pair.')
+    .setValue('Colour key: CRM leads in bold red = below target; Meta Spent in bold red = over Budget; Lead Achieved META: green = at/above target, orange = 50-99%, red = below 50%. Qualified Lead % = Number of Quality Leads x 100 / CRM leads. Target, Budget and Meta show once per leader-brand pair. Lead Frequency = leads of the row that were also generated for another brand (same e-mail or phone in the CRM_Dump).')
     .setFontStyle('italic').setFontColor('#546e7a');
 
   // Per-brand check block
