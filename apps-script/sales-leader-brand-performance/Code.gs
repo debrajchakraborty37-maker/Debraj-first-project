@@ -3,9 +3,9 @@
  *
  * Tabs written by "Performance > Refresh data" (manual refresh only; no auto-update):
  *   Master Dashboard  : one-page view for management (KPI tiles, insights, charts, leader and brand tables, checks)
- *   Performance       : MTD (month to date) - one row per Leader x Brand (x Lead Source counted in the CRM column)
+ *   Leader Performance: MTD (month to date) - one row per Leader x Brand (x Lead Source counted in the CRM column). Formerly named "Performance".
  *   FTD Performance   : the same layout for the report day only (FTD = "for the day", normally yesterday)
- *   Brand Performance : the same as Performance (MTD) with the columns swapped: Brand Name in column A, Sales Leader Name in column B,
+ *   Brand Performance : the same as Leader Performance (MTD) with the columns swapped: Brand Name in column A, Sales Leader Name in column B,
  *                       rows grouped by brand (brand name shown once per brand)
  *
  * Sources (Master = Master PM Report v5, EBG = EBG Ad Accounts):
@@ -26,16 +26,24 @@
  *   Daewoo (Aryan) = Meta account "Daewoo Appliances Affairs Studio"
  *   S.O Daewoo     = Meta account "Daewoo x ShootOrder"
  *
+ * "Performance > Send Email": sends ONE e-mail (to CFG.EMAIL_TO): month-end lead projection as the headline, an "Actions needed" block
+ *   (action, owner, by when), brand-wise table (lead target, CPL actual vs target, cost per CRM lead, spend), sales leader-wise lead gaps
+ *   (leads only) and the top 5 leader x brand lead gaps. Brands over budget are split into: Pause (target met), Cost efficiency (over
+ *   budget and short on leads), and low leads under budget (fix tracking / sync, creative or conversion; never "spend more" unless the
+ *   budget left can close the gap). CPL = Meta spend / Meta leads (as in the Master); cost per CRM lead = Meta spend / CRM Facebook leads.
+ *
  * Red + bold alerts:
  *   META Spent        : red when Meta Spent is above the Budget of that leader-brand pair
  *   Lead Achieved CRM : red when the pair's CRM leads are below its Lead Target
  */
 const CFG = {
   OUT_SHEET_ID: 'PASTE_THIS_SHEET_ID', // this sheet
-  OUT_TAB:      'Performance',                                   // MTD tab
+  OUT_TAB:      'Leader Performance',                            // MTD tab (was named 'Performance'; renamed automatically on refresh, see RENAME_TABS)
   FTD_TAB:      'FTD Performance',                               // FTD tab
   BRAND_TAB:    'Brand Performance',                             // MTD tab with Brand in column A and Sales Leader in column B
   DASH_TAB:     'Master Dashboard',                              // dashboard tab
+  RENAME_TABS:  { 'Performance': 'Leader Performance' },         // old tab name -> new name: renamed on refresh when the old tab exists and the new one does not
+  REMOVE_TABS:  [],                                              // tabs deleted on refresh (only if cell A1 reads "Sales Leader Name"); none now
   MASTER_ID:    'PASTE_MASTER_PM_REPORT_SHEET_ID',  // Master PM Report v5
   EBG_ID:       'PASTE_EBG_AD_ACCOUNTS_SHEET_ID',  // EBG Ad Accounts
   META_SOURCE:  'EBG',                       // 'EBG' = Meta leads/spend from EBG tabs | 'MASTER' = Master > MTD/FTD Brand wise
@@ -49,7 +57,16 @@ const CFG = {
   ALLOCATE_BASIS: 'REQUEST',   // how to split: 'REQUEST' = share of requested leads/day
                                //               'CRM'     = share of actual CRM leads
   CRM_RED_RULE: 'TARGET',      // CRM shown red when below: 'TARGET' = Lead Target | 'META' = Meta leads
-  LEADER_ONCE: true            // true = show each leader name once; false = repeat on every row
+  LEADER_ONCE: true,           // true = show each leader name once; false = repeat on every row
+  EMAIL_TO:   'PASTE_RECIPIENT_EMAIL',   // "Send Email" button: who receives the report (add more with commas: 'a@x.com, b@x.com')
+  EMAIL_NAME: 'CRM Team',              // sender name shown on the e-mail
+  EMAIL_MAX_ROWS: 10,                  // rows shown per table in the e-mail (the rest are summarised as "+ N more")
+  EMAIL_MAX_ACTIONS: 8,                // rows in the "Actions needed" block
+  OWNER_SPEND: 'Performance Marketing',// owner of spend actions (pause, cost efficiency, creative); lead-gap actions are owned by the sales leaders
+  OWNER_CRM:  'CRM Team',              // owner of tracking / sync actions (Meta leads that do not reach the CRM)
+  EMAIL_SYNC_GAP: 25,                  // % of Meta leads not in the CRM (as Facebook leads) above which the action is "fix tracking and sync"
+  DUE_PAUSE_DAYS: 0,                   // "by when" for pause actions: 0 = today
+  DUE_FIX_DAYS: 3                      // "by when" for fix actions: days after sending
 };
 
 // The two periods share one engine. Column positions are 0-based indexes into the Master / EBG ranges.
@@ -126,6 +143,8 @@ function onOpen() {
     .addItem('Refresh data', 'refreshPerformance')
     .addItem('Refresh Brand Performance (1 tab)', 'refreshBrandPerformance')
     .addItem('Refresh MTM-Trends (2 tabs)', 'refreshMtmTrends')
+    .addSeparator()
+    .addItem('Send Email', 'sendImprovementEmail')
     .addToUi();
 }
 
@@ -136,12 +155,13 @@ function refreshPerformance() {
   const out = SpreadsheetApp.openById(CFG.OUT_SHEET_ID);
   const mtd = computePeriod_(ctx, PERIODS.MTD);
   const ftd = computePeriod_(ctx, PERIODS.FTD);
+  renameOldTabs_(out);                                  // 'Performance' -> 'Leader Performance' (first refresh only)
   writePeriod_(out, mtd);
   writePeriod_(out, ftd);
-  writePeriod_(out, brandView_(mtd));                   // Brand Performance: same data as Performance, brand first
+  writePeriod_(out, brandView_(mtd));                   // Brand Performance: same data as Leader Performance, brand first
   buildDashboard_(out, ctx, mtd, ftd);
   orderTabs_(out);
-  out.toast('Refreshed: Master Dashboard, Performance (MTD, ' + mtd.rows.length + ' rows), FTD Performance (' +
+  out.toast('Refreshed: Master Dashboard, Leader Performance (MTD, ' + mtd.rows.length + ' rows), FTD Performance (' +
             ftd.rows.length + ' rows) and Brand Performance.', 'Performance', 6);
 }
 
@@ -150,15 +170,16 @@ function refreshBrandPerformance() {
   const ctx = loadContext_();
   const out = SpreadsheetApp.openById(CFG.OUT_SHEET_ID);
   const mtd = computePeriod_(ctx, PERIODS.MTD);
+  renameOldTabs_(out);
   writePeriod_(out, brandView_(mtd));
   orderTabs_(out);
   out.toast('Refreshed: Brand Performance (MTD, ' + mtd.rows.length + ' rows).', 'Performance', 6);
 }
 
 /**
- * Brand Performance = the MTD result of the Performance tab with the first two columns swapped
+ * Brand Performance = the MTD result of the Leader Performance tab with the first two columns swapped
  * (A = Brand Name, B = Sales Leader Name; E:F swapped the same way), rows sorted by brand, then leader, then lead source.
- * Every number is the same as on the Performance tab, so the totals and the check blocks tie exactly.
+ * Every number is the same as on the Leader Performance tab, so the totals and the check blocks tie exactly.
  */
 function brandView_(R) {
   const order = R.rows.map((r, i) => i).sort((a, b) => {
@@ -172,6 +193,245 @@ function brandView_(R) {
     rowInfo: order.map(i => R.rowInfo[i]),
     swap: true
   });
+}
+
+/* ------------------------------ Send Email: month-end projection and actions needed ------------------------------ */
+
+/**
+ * "Performance > Send Email". Works out the MTD numbers fresh (same engine as the Leader Performance tab) and sends ONE e-mail:
+ * the month-end projection as the headline, an "Actions needed" block (action, owner, by when), then brand-wise tables (lead target, CPL, spend),
+ * sales leader-wise tables (leads only) and the biggest lead gaps by leader x brand.
+ */
+function sendImprovementEmail() {
+  const ctx = loadContext_();
+  const mtd = computePeriod_(ctx, PERIODS.MTD);
+  const ym = ctx.fmt(ctx.reportDate, 'yyyy-MM');
+  const dim = new Date(Date.UTC(+ym.substr(0, 4), +ym.substr(5, 2), 0)).getUTCDate();      // days in the report month
+  const due = n => (n > 0 ? 'By ' : 'Today, ') + ctx.fmt(new Date(Date.now() + n * 86400000), 'd MMM');
+  const rep = improvementReport_(mtd, {
+    from: ctx.fmt(ctx.reportDate, "'1' MMM"), to: ctx.fmt(ctx.reportDate, 'd MMM yyyy'),
+    days: ctx.days, dim: dim, divisor: ctx.divisor,
+    duePause: due(CFG.DUE_PAUSE_DAYS), dueFix: due(CFG.DUE_FIX_DAYS)
+  });
+  MailApp.sendEmail({ to: CFG.EMAIL_TO, subject: rep.subject, body: rep.text, htmlBody: rep.html, name: CFG.EMAIL_NAME });
+  try { SpreadsheetApp.openById(CFG.OUT_SHEET_ID).toast('E-mail sent to ' + CFG.EMAIL_TO + ': ' + rep.summary, 'Send Email', 8); } catch (e) { /* toast is optional */ }
+}
+
+const lakh_ = n => {                                           // Rs 54.9 L, Rs 1.20 Cr, Rs 8,500
+  const a = Math.abs(n), sg = n < 0 ? '-' : '';
+  if (a >= 1e7) return sg + 'Rs ' + (a / 1e7).toFixed(2) + ' Cr';
+  if (a >= 1e5) return sg + 'Rs ' + (a / 1e5).toFixed(2) + ' L';
+  return sg + 'Rs ' + inr_(a);
+};
+const esc_ = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** The two red alerts of the sheet, for one brand, one sales leader or one leader-brand pair. */
+function redFlags_(x) {
+  const lowLeads = x.target > 0 && x.crm < x.target;               // CRM leads below the Lead Target (red on the sheet)
+  const over = x.spend > x.budget + 0.5;                           // Meta spend above the Budget (red on the sheet; includes spend with no budget)
+  return { lowLeads: lowLeads, over: over, gap: lowLeads ? x.target - x.crm : 0, overBy: over ? x.spend - x.budget : 0 };
+}
+
+/** The four cases a brand can be in (rank = order in the e-mail). */
+const EMAIL_CASES = {
+  PAUSE:      { rank: 0, label: 'Pause: target met',                            color: '#e65100' },
+  EFFICIENCY: { rank: 1, label: 'Cost efficiency: over budget, short on leads', color: '#c62828' },
+  LOWLEADS:   { rank: 2, label: 'Fix conversion, tracking, creative',           color: '#6a1b9a' },
+  SCALE:      { rank: 3, label: 'Budget can close the gap',                     color: '#1565c0' }
+};
+
+/** Builds the e-mail (HTML + plain text) from one MTD result. Pure function: no Apps Script services, so it can be tested. */
+function improvementReport_(mtd, info) {
+  const RED = '#c62828', MAX = CFG.EMAIL_MAX_ROWS, MAXA = CFG.EMAIL_MAX_ACTIONS;
+  const T = mtd.totals, days = info.days, dim = info.dim || days, left = Math.max(dim - days, 0);
+  const tf = dim / days;                                  // MTD -> full month (leads and lead target)
+  const bf = (info.divisor || 30) / days;                 // MTD budget -> monthly budget (the Master spreads the monthly budget over 'divisor' days)
+  const rs = n => 'Rs ' + inr_(n);
+  const rate_ = n => n >= 10 ? inr_(n) : p1_(n);
+  const approx = n => { const s = Math.abs(n) >= 1000 ? 100 : 10; return Math.round(n / s) * s; };
+  const strip = x => x.replace(/<br>/g, ' / ').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&rarr;/g, '->');
+  const key = norm_;
+
+  // ---- one record per brand / leader / leader-brand pair, with month figures, CPL and the case
+  const enrich = a => {
+    const f = redFlags_(a);
+    const mT = a.target * tf, mB = a.budget * bf;                      // full-month lead target and budget
+    const meta = a.meta || 0;                                          // Meta leads (EBG, all lead sources)
+    const cpl = meta > 0 ? a.spend / meta : null;                      // CPL = Meta spend / Meta leads (the same CPL as the Master)
+    const cplCrm = a.crm > 0 ? a.spend / a.crm : null;                 // cost per CRM (Facebook) lead
+    const notInCrm = meta > 0 ? Math.max(meta - a.crm, 0) * 100 / meta : null;   // % of Meta leads that are not CRM Facebook leads
+    const tcpl = mT > 0 && mB > 0 ? mB / mT : null;                    // target CPL = monthly budget / monthly lead target
+    const need = Math.max(mT - a.crm, 0);                              // leads still missing for the month target
+    const room = Math.max(mB - a.spend, 0);                            // budget not yet spent this month
+    const buy = cplCrm ? room / cplCrm : 0;                            // CRM leads the remaining budget buys at today's cost per CRM lead
+    const perDayNow = days > 0 ? a.crm / days : 0, perDayNeed = left > 0 ? need / left : null;
+    let kind = '';
+    if (f.over && !f.lowLeads) kind = 'PAUSE';                         // over budget because it over-delivered (or has no lead target)
+    else if (f.over && f.lowLeads) kind = 'EFFICIENCY';                // over budget and short on leads
+    else if (f.lowLeads) kind = (cplCrm && tcpl && cplCrm <= tcpl && buy >= need) ? 'SCALE' : 'LOWLEADS';
+    return Object.assign({}, a, { f: f, kind: kind, noTarget: !(a.target > 0), mT: mT, mB: mB, meta: meta, cpl: cpl, cplCrm: cplCrm, notInCrm: notInCrm, tcpl: tcpl, need: need, room: room, buy: buy,
+                                  perDayNow: perDayNow, perDayNeed: perDayNeed });
+  };
+  const byBrand = aggregate_(mtd.pairRows, 'brand').map(enrich);
+  const byLeader = aggregate_(mtd.pairRows, 'leader').map(enrich);
+  const pairs = mtd.pairRows.map(p => enrich({ name: p.leader + ' | ' + p.brand, leader: p.leader, brand: p.brand, target: p.target, crm: p.crm,
+                                               spend: p.metaSpend, budget: p.budget }));
+  const fb = byBrand.filter(a => a.kind).sort((a, b) => EMAIL_CASES[a.kind].rank - EMAIL_CASES[b.kind].rank ||
+    (b.f.overBy - a.f.overBy) || (b.f.gap - a.f.gap) || a.name.localeCompare(b.name));
+  const shortL = byLeader.filter(a => a.f.lowLeads).sort((a, b) => b.f.gap - a.f.gap || a.name.localeCompare(b.name));
+  const metL = byLeader.filter(a => a.target > 0 && !a.f.lowLeads).sort((a, b) => a.name.localeCompare(b.name));
+  const shortP = pairs.filter(a => a.f.lowLeads).sort((a, b) => b.f.gap - a.f.gap || a.name.localeCompare(b.name));
+  const metP = pairs.filter(a => a.target > 0 && !a.f.lowLeads).sort((a, b) => a.name.localeCompare(b.name));
+  const of = k => fb.filter(a => a.kind === k);
+
+  // ---- headline: where the month lands
+  const projCrm = T.crm * tf, monthTarget = T.target * tf, gapM = monthTarget - projCrm, rate = T.crm / days;
+  const needDay = left > 0 ? Math.max(monthTarget - T.crm, 0) / left : null;
+  const monthBud = T.budget * bf, projSpend = T.spend * tf;
+  const ach = T.target > 0 ? T.crm * 100 / T.target : null;
+  const period = info.from + ' to ' + info.to;
+  const nP = of('PAUSE').length, nE = of('EFFICIENCY').length, nL = of('LOWLEADS').length + of('SCALE').length;
+  const headline = monthTarget > 0
+    ? 'Month-end leads ~' + inr_(approx(projCrm)) + ' vs ' + inr_(approx(monthTarget)) + ' target' + (gapM > 0.5 ? ' (gap ~' + inr_(approx(gapM)) + ')' : ' (on track)')
+    : 'Month-end lead projection';
+  const parts = [];
+  if (nP) parts.push('pause ' + nP); if (nE) parts.push('cost efficiency ' + nE); if (nL) parts.push('low leads ' + nL);
+  const subject = headline + (parts.length ? ' | ' + parts.join(', ') : '') + ' | MTD ' + period;
+
+  // ---- lead definition: CRM leads = Facebook source only; the Master brand tab counts all sources
+  const chkBy = {}; (mtd.chk || []).forEach(r => { chkBy[key(r[0])] = r; });
+  const ex = (fb.length ? fb : byBrand).map(a => chkBy[key(a.name)]).filter(r => r && Number(r[9]) > Number(r[8]))
+    .sort((a, b) => Number(b[9]) - Number(a[9]))[0];
+  const defn = 'Lead definition: CRM leads = Facebook-source leads only (' + inr_(T.crm) + ' of ' + inr_(mtd.allCounted) + ' CRM leads from all sources, MTD). ' +
+    'The Master brand tab counts all sources' + (ex ? ', for example ' + esc_(ex[0]) + ': ' + inr_(ex[8]) + ' Facebook vs ' + inr_(ex[9]) + ' all sources' : '') + '. Both are right; they measure different things.';
+
+  // ---- actions needed (action, owner, by when)
+  const topLeaders = brand => pairs.filter(p => key(p.brand) === key(brand) && p.f.lowLeads).sort((a, b) => b.f.gap - a.f.gap).slice(0, 2).map(p => esc_(p.leader));
+  const actions = [];
+  const pause = of('PAUSE');
+  if (pause.length) actions.push({ kind: 'PAUSE', due: info.duePause, owner: esc_(CFG.OWNER_SPEND),
+    text: '<b>Pause or cap Meta spend.</b> The lead target is already met, so more spend buys nothing the plan needs: ' + pause.map(a => esc_(a.name) + ' (' +
+      (a.budget > 0 ? Math.round(a.spend * 100 / a.budget) + '% of budget' : 'no budget') + (a.noTarget ? ', no lead target' : '') + ')').join(', ') + '.' });
+  of('EFFICIENCY').forEach(a => actions.push({ kind: 'EFFICIENCY', due: info.dueFix, owner: esc_(CFG.OWNER_SPEND),
+    text: '<b>' + esc_(a.name) + ':</b> over budget by ' + lakh_(a.f.overBy) + ' and short by ' + inr_(a.f.gap) + ' leads. ' +
+      (a.cpl ? 'CPL ' + rs(a.cpl) + (a.tcpl ? ' vs ' + rs(a.tcpl) + ' target' : '') + (a.cplCrm ? ' (cost per CRM lead ' + rs(a.cplCrm) + ')' : '') + '. '
+             : (a.cplCrm ? 'Cost per CRM lead ' + rs(a.cplCrm) + '. ' : 'No leads yet. ')) +
+      'Cost-efficiency problem: review targeting, creative and landing page and bring CPL to target.' }));
+  of('LOWLEADS').forEach(a => {
+    const ld = topLeaders(a.name);
+    const syncBig = a.notInCrm != null && a.notInCrm >= CFG.EMAIL_SYNC_GAP;      // many Meta leads never reach the CRM as Facebook leads
+    const cplOk = a.cpl != null && a.tcpl != null && a.cpl <= a.tcpl;            // cost per Meta lead is within target
+    const bits = [];
+    if (left > 0 && a.perDayNeed != null) bits.push('needs ' + rate_(a.perDayNeed) + ' leads/day for the ' + left + ' days left (now ' + rate_(a.perDayNow) + '/day)');
+    if (a.cpl) bits.push('CPL ' + rs(a.cpl) + (a.tcpl ? ' vs ' + rs(a.tcpl) + ' target' : '') + (cplOk ? ' (within target)' : ''));
+    if (a.cplCrm) bits.push('cost per CRM lead ' + rs(a.cplCrm));
+    if (a.meta > 0) bits.push(inr_(a.meta) + ' Meta leads vs ' + inr_(a.crm) + ' CRM leads (' + Math.round(a.notInCrm) + '% not in the CRM as Facebook leads)');
+    else if (!(a.crm > 0)) bits.push('no leads yet: check tracking');
+    const room = a.cplCrm ? lakh_(a.room) + ' of budget left buys about ' + inr_(a.buy) + ' CRM leads at today\'s cost per CRM lead against ' + inr_(a.need) + ' still needed' +
+      (a.buy < a.need ? ', so more spend will not close the gap.' : ', but the cost per CRM lead is above target, so more spend would be inefficient.') : '';
+    let fix;
+    if (!(a.meta > 0) && !(a.crm > 0)) fix = 'No leads recorded: check the ad account link and tracking first.';
+    else if (syncBig && cplOk) fix = 'Cost per Meta lead is within target; the gap is leads not reaching the CRM. Fix tracking and sync first, not budget.';
+    else if (syncBig) fix = 'Fix tracking and sync, and bring CPL to target (creative, targeting), not budget.';
+    else if (cplOk) fix = 'The budget left cannot cover the gap: review the target or budget.';
+    else fix = 'Fix creative, targeting and conversion, not budget.';
+    const own = [];
+    if (ld.length) own.push('Sales: ' + ld.join(', '));
+    if (syncBig) own.push('CRM: ' + esc_(CFG.OWNER_CRM));
+    if (!(syncBig && cplOk)) own.push('Marketing: ' + esc_(CFG.OWNER_SPEND));
+    actions.push({ kind: 'LOWLEADS', due: info.dueFix, owner: own.join('<br>'),
+      text: '<b>' + esc_(a.name) + ':</b> short by ' + inr_(a.f.gap) + ' leads; ' + bits.join('; ') + '. ' + (room ? room + ' ' : '') + fix });
+  });
+  of('SCALE').forEach(a => actions.push({ kind: 'SCALE', due: info.dueFix, owner: esc_(CFG.OWNER_SPEND),
+    text: '<b>' + esc_(a.name) + ':</b> short by ' + inr_(a.f.gap) + ' leads. Cost per CRM lead ' + rs(a.cplCrm) + ' is within the ' + rs(a.tcpl) + ' target and ' + lakh_(a.room) +
+      ' of budget left buys about ' + inr_(a.buy) + ' CRM leads against ' + inr_(a.need) + ' needed: scale within the remaining budget.' }));
+
+  // ---- HTML
+  const th = 'style="background:#0d47a1;color:#fff;padding:6px 8px;text-align:right;font-size:12px;white-space:nowrap"';
+  const thL = 'style="background:#0d47a1;color:#fff;padding:6px 8px;text-align:left;font-size:12px"';
+  const td = (v, red, left_) => '<td style="padding:6px 8px;border-bottom:1px solid #e0e0e0;font-size:12px;white-space:nowrap;text-align:' + (left_ ? 'left' : 'right') +
+    ';' + (red ? 'color:' + RED + ';font-weight:bold;' : '') + '">' + v + '</td>';
+  const tdW = (v, bold) => '<td style="padding:6px 8px;border-bottom:1px solid #e0e0e0;font-size:12px;vertical-align:top;text-align:left;' + (bold ? 'font-weight:bold;' : '') + '">' + v + '</td>';
+  const h3 = t => '<h3 style="margin:18px 0 6px;font-size:14px;color:#0d47a1">' + t + '</h3>';
+  const more = (n, what) => n > 0 ? '<p style="margin:4px 0 0;font-size:12px;color:#666">+ ' + n + ' more ' + what + ': see the Leader Performance tab.</p>' : '';
+  const tagOf = k => '<span style="color:' + EMAIL_CASES[k].color + ';font-weight:bold">' + EMAIL_CASES[k].label + '</span>';
+  const cap = (list, n) => list.slice(0, n).map(a => esc_(a.name)).join(', ') + (list.length > n ? ' and ' + (list.length - n) + ' more' : '');
+
+  const bullets = [];
+  bullets.push('Run rate <b>' + inr_(rate) + '</b> leads/day over ' + days + ' days (' + inr_(T.crm) + ' so far), ' + left + ' day(s) left.' +
+    (needDay != null && needDay > 0 ? ' Needed to reach the target: <b>' + inr_(needDay) + '</b>/day.' : ''));
+  bullets.push('MTD: ' + inr_(T.crm) + ' of ' + inr_(T.target) + ' target' + (ach == null ? '' : ' (' + p1_(ach) + '%)') + '. This is the less important number: the month-end line above is where it lands.');
+  bullets.push('Meta spend: <b>' + lakh_(T.spend) + '</b> MTD against a budget of ' + lakh_(T.budget) + (T.budget > 0 ? ' (' + p1_(T.spend * 100 / T.budget) + '%)' : '') +
+    '; at this pace the month ends near <b>' + lakh_(projSpend) + '</b> against the monthly budget of ' + lakh_(monthBud) + '.');
+  if (nE) bullets.push('Spending more but getting fewer leads (brands): <b>' + cap(of('EFFICIENCY'), 6) + '</b>.');
+  const box = '<div style="background:#f3f6fb;border-left:4px solid ' + (gapM > 0.5 ? RED : '#2e7d32') + ';padding:10px 14px;margin:10px 0">' +
+    '<div style="font-weight:bold;color:#0d47a1">Month-end projection (MTD ' + esc_(period) + ': ' + days + ' of ' + dim + ' days)</div>' +
+    (monthTarget > 0 ? '<div style="font-size:18px;font-weight:bold;margin:4px 0">~' + inr_(projCrm) + ' CRM leads vs full-month target ' + inr_(monthTarget) + ' &rarr; ' +
+      (gapM > 0.5 ? '<span style="color:' + RED + '">gap ~' + inr_(gapM) + '</span>' : '<span style="color:#2e7d32">on track</span>') + '</div>' : '') +
+    '<ul style="margin:4px 0 4px 18px;padding:0">' + bullets.map(x => '<li style="margin:3px 0;font-size:13px">' + x + '</li>').join('') + '</ul>' +
+    '<div style="font-size:11px;color:#555;margin-top:6px">' + defn + '</div></div>';
+
+  const shownA = actions.slice(0, MAXA);
+  const actHtml = h3('Actions needed') + (actions.length
+    ? '<table style="border-collapse:collapse;width:100%;max-width:860px"><tr><th ' + thL + '>#</th><th ' + thL + '>Action</th><th ' + thL + '>Owner</th><th ' + thL + '>By when</th></tr>' +
+      shownA.map((a, i) => '<tr>' + tdW(i + 1) + tdW(a.text) + tdW(a.owner, true) + tdW(esc_(a.due), true) + '</tr>').join('') + '</table>' +
+      (actions.length > MAXA ? '<p style="margin:4px 0 0;font-size:12px;color:#666">+ ' + (actions.length - MAXA) + ' more action(s): see table 1.</p>' : '')
+    : '<p style="margin:0;font-size:13px">No action needed: every brand is on or above its lead target and within budget.</p>');
+
+  const brandTable = h3('1. Brand-wise: leads, CPL and spend') + (fb.length
+    ? '<table style="border-collapse:collapse;width:100%;max-width:860px"><tr><th ' + thL + '>Brand</th><th ' + th + '>Lead Target</th><th ' + th + '>CRM Leads</th><th ' + th + '>Short by</th>' +
+      '<th ' + th + '>Budget</th><th ' + th + '>Spent</th><th ' + th + '>Spent %</th><th ' + th + '>CPL (actual / target)</th><th ' + th + '>Cost / CRM lead</th><th ' + thL + '>Case</th></tr>' +
+      fb.slice(0, MAX).map(a => '<tr>' + td(esc_(a.name), false, true) + td(a.target > 0 ? inr_(a.target) : '-') + td(inr_(a.crm), a.f.lowLeads) +
+        td(a.f.lowLeads ? inr_(a.f.gap) : '-', a.f.lowLeads) + td(a.budget > 0 ? lakh_(a.budget) : '-') + td(lakh_(a.spend), a.f.over) +
+        td(a.budget > 0 ? Math.round(a.spend * 100 / a.budget) + '%' : '-', a.f.over) +
+        td((a.cpl ? rs(a.cpl) : '-') + ' / ' + (a.tcpl ? rs(a.tcpl) : '-'), a.cpl && a.tcpl && a.cpl > a.tcpl) +
+        td(a.cplCrm ? rs(a.cplCrm) : '-', a.cplCrm && a.tcpl && a.cplCrm > a.tcpl) + td(tagOf(a.kind), false, true) + '</tr>').join('') + '</table>' +
+      more(fb.length - MAX, 'brands')
+    : '<p style="margin:0;font-size:13px">Nothing flagged: all brands are on or above target and within budget.</p>');
+
+  const leaderTable = h3('2. Sales Leader-wise: lead gaps (leads only)') + (shortL.length
+    ? '<table style="border-collapse:collapse;width:100%;max-width:860px"><tr><th ' + thL + '>Sales Leader</th><th ' + th + '>Lead Target</th><th ' + th + '>CRM Leads</th><th ' + th + '>Short by</th>' +
+      '<th ' + th + '>Achieved</th><th ' + th + '>Leads/day: needed (now)</th></tr>' +
+      shortL.slice(0, MAX).map(a => '<tr>' + td(esc_(a.name), false, true) + td(inr_(a.target)) + td(inr_(a.crm), true) + td(inr_(a.f.gap), true) +
+        td(p1_(a.crm * 100 / a.target) + '%', true) + td(a.perDayNeed != null && a.need > 0 ? rate_(a.perDayNeed) + ' (' + rate_(a.perDayNow) + ')' : '-') + '</tr>').join('') + '</table>' +
+      more(shortL.length - MAX, 'sales leaders')
+    : '<p style="margin:0;font-size:13px">All sales leaders are on or above their lead target.</p>') +
+    (metL.length ? '<p style="margin:6px 0 0;font-size:12px;color:#2e7d32">Met requirement: ' + cap(metL, 12) + '.</p>' : '') +
+    '<p style="margin:4px 0 0;font-size:11px;color:#777">Leader-level spend is not shown: it is the brand\'s spend split across its leaders, not the leader\'s own decision. Spend is shown at brand level (table 1).</p>';
+
+  const pairTable = h3('3. Sales Leader x Brand: top ' + Math.min(5, shortP.length) + ' lead gaps' + (shortP.length > 5 ? ' (of ' + shortP.length + ' short)' : '')) + (shortP.length
+    ? '<table style="border-collapse:collapse;width:100%;max-width:860px"><tr><th ' + thL + '>Sales Leader</th><th ' + thL + '>Brand</th><th ' + th + '>Lead Target</th><th ' + th + '>CRM Leads</th><th ' + th + '>Short by</th>' +
+      '<th ' + th + '>Achieved</th><th ' + th + '>Leads/day: needed (now)</th></tr>' +
+      shortP.slice(0, 5).map(a => '<tr>' + td(esc_(a.leader), false, true) + td(esc_(a.brand), false, true) + td(inr_(a.target)) + td(inr_(a.crm), true) + td(inr_(a.f.gap), true) +
+        td(p1_(a.crm * 100 / a.target) + '%', true) + td(a.perDayNeed != null && a.need > 0 ? rate_(a.perDayNeed) + ' (' + rate_(a.perDayNow) + ')' : '-') + '</tr>').join('') + '</table>'
+    : '<p style="margin:0;font-size:13px">No leader x brand row is short of its lead target.</p>') +
+    (metP.length ? '<p style="margin:6px 0 0;font-size:12px;color:#2e7d32">Met requirement (' + metP.length + '): ' + cap(metP, 8) + '.</p>' : '');
+
+  const html =
+    '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#222;line-height:1.5;max-width:880px">' +
+    '<p>Dear Team,</p><p>Here is where the month lands and what needs to be done.</p>' + box + actHtml + brandTable + leaderTable + pairTable +
+    '<p style="font-size:11px;color:#777;margin:14px 0 0">How to read: Pause = over the MTD budget with the lead target already met. Cost efficiency = over the MTD budget and short on leads. ' +
+    'Fix conversion, tracking, creative = short on leads and CPL above target (or the budget left cannot close the gap). Budget can close the gap = CPL within target and the budget left buys the missing leads. ' +
+    'Month figures = MTD scaled to the days in the month; target CPL = monthly budget / monthly lead target; CPL = Meta spend / Meta leads (as in the Master; Meta counts all lead sources); cost per CRM lead = Meta spend / CRM (Facebook) leads. ' +
+    'Source: SALES LEADER_BRAND_PERFORMANCE (Master PM Report v5 and EBG Ad Accounts).</p>' +
+    '<p style="margin-top:16px">Best Regards,<br>CRM Team</p></div>';
+
+  // ---- plain text version (for mail apps that do not show HTML)
+  const tline = a => ' - ' + a.name + ': leads ' + inr_(a.crm) + ' of ' + inr_(a.target) + ' (short ' + inr_(a.f.gap) + ')';
+  const text = 'Dear Team,\n\nHere is where the month lands and what needs to be done.\n\n' +
+    (monthTarget > 0 ? 'Month-end projection: ~' + inr_(projCrm) + ' CRM leads vs full-month target ' + inr_(monthTarget) + (gapM > 0.5 ? ' (gap ~' + inr_(gapM) + ')' : ' (on track)') + '\n' : '') +
+    bullets.map(x => ' * ' + strip(x)).join('\n') + '\n' + strip(defn) +
+    '\n\nACTIONS NEEDED\n' + (actions.length ? shownA.map((a, i) => (i + 1) + '. ' + strip(a.text) + '\n   Owner: ' + strip(a.owner) + ' | By when: ' + a.due).join('\n') : ' - None') +
+    '\n\n1. Brand-wise\n' + (fb.length ? fb.slice(0, MAX).map(a => ' - ' + a.name + ': ' + EMAIL_CASES[a.kind].label + ' | leads ' + inr_(a.crm) + ' of ' + inr_(a.target) + ', spent ' + lakh_(a.spend) +
+      ' of ' + lakh_(a.budget) + ', CPL ' + (a.cpl ? rs(a.cpl) : '-') + ' / ' + (a.tcpl ? rs(a.tcpl) : '-') + ', cost per CRM lead ' + (a.cplCrm ? rs(a.cplCrm) : '-')).join('\n') : ' - Nothing flagged') +
+    '\n\n2. Sales Leader-wise (leads only)\n' + (shortL.length ? shortL.slice(0, MAX).map(tline).join('\n') : ' - None short') + (metL.length ? '\n Met requirement: ' + cap(metL, 12) : '') +
+    '\n\n3. Sales Leader x Brand: top lead gaps\n' + (shortP.length ? shortP.slice(0, 5).map(tline).join('\n') : ' - None short') + (metP.length ? '\n Met requirement (' + metP.length + '): ' + cap(metP, 8) : '') +
+    '\n\nBest Regards,\nCRM Team';
+
+  const summary = nP + ' to pause, ' + nE + ' cost-efficiency, ' + nL + ' low-leads brand(s)';
+  return { subject: subject, html: html, text: text, summary: summary,
+           data: { brands: fb, leaders: shortL, pairs: shortP.slice(0, 5), pairsMet: metP, leadersMet: metL, actions: actions, totals: T,
+                   projection: { crm: projCrm, target: monthTarget, gap: gapM, spend: projSpend, budget: monthBud, needDay: needDay } } };
 }
 
 /* ------------------------------ data loading ------------------------------ */
@@ -542,7 +802,7 @@ function computePeriod_(ctx, P) {
            masterTotal: masterTotal, days: days, reportDate: reportDate };
 }
 
-/* ------------------------------ period tab (Performance / FTD Performance) ------------------------------ */
+/* ------------------------------ period tab (Leader Performance / FTD Performance) ------------------------------ */
 
 function writePeriod_(out, R) {
   const P = R.P, rows = R.rows, norm = norm_;
@@ -1033,8 +1293,30 @@ function buildDashboard_(out, ctx, mtd, ftd) {
   return { failedChecks: failed };
 }
 
-/** Tab order: Performance, FTD Performance, Master Dashboard, Brand Performance (any other tab stays after them). */
+/** Renames old tabs (CFG.RENAME_TABS) so the existing tab, its position and its tab colour are kept. Does nothing if the new name already exists. */
+function renameOldTabs_(out) {
+  Object.keys(CFG.RENAME_TABS).forEach(oldName => {
+    const s = out.getSheetByName(oldName);
+    if (s && !out.getSheetByName(CFG.RENAME_TABS[oldName])) s.setName(CFG.RENAME_TABS[oldName]);
+  });
+}
+
+/**
+ * Deletes the tabs listed in CFG.REMOVE_TABS.
+ * Safety: a tab is deleted only if cell A1 reads "Sales Leader Name" (the Leader Performance layout), and never if it is the last tab.
+ */
+function removeOldTabs_(out) {
+  CFG.REMOVE_TABS.forEach(name => {
+    const s = out.getSheetByName(name);
+    if (!s || out.getSheets().length < 2) return;
+    if (clean_(s.getRange(1, 1).getValue()) !== 'Sales Leader Name') return;
+    out.deleteSheet(s);
+  });
+}
+
+/** Tab order: Leader Performance, FTD Performance, Master Dashboard, Brand Performance (any other tab stays after them). */
 function orderTabs_(out) {
+  removeOldTabs_(out);
   [CFG.OUT_TAB, CFG.FTD_TAB, CFG.DASH_TAB, CFG.BRAND_TAB].forEach((name, i) => {
     const s = out.getSheetByName(name);
     if (s) { out.setActiveSheet(s); out.moveActiveSheet(i + 1); }
@@ -1113,7 +1395,7 @@ function buildInsights_(mtd, ftd, mL, mB, fL, fB, ctx) {
 /**
  * MTM-TRENDS (Month-To-Month trends)  -  BRAND-WISE performance and gap analysis, Sales vs Performance Marketing.
  *
- * Creates ONLY two tabs and never touches Performance, FTD Performance or Master Dashboard:
+ * Creates ONLY two tabs and never touches Leader Performance, FTD Performance or Master Dashboard:
  *   MTM-Trends            : Brand Name | Sales Leader Name | Total Number of Leads | Number of Quality Leads | Quality Leads % | CPL (Rs) |
  *                           TAT (avg working hrs) | TAT within 30 min % | Leads measured for TAT | Target CPL (Rs) | Gap Owner | Where is the gap
  *                           (brand total rows and a grand total), plus the regression analysis (Quality ~ TAT) and its checks.
@@ -1122,14 +1404,14 @@ function buildInsights_(mtd, ftd, mL, mB, fL, fB, ctx) {
  * Menu: Performance > Refresh MTM-Trends (2 tabs)   (manual only, like the rest of the project).
  *
  * Sources (all figures are MTD = 1st of the month to the Master's report date):
- *   Total Number of Leads / Number of Quality Leads / Quality Leads % : exactly the Performance tab (Facebook CRM leads of
+ *   Total Number of Leads / Number of Quality Leads / Quality Leads % : exactly the Leader Performance tab (Facebook CRM leads of
  *                           Master > CRM_Dump; Quality = Status in CFG.QUALITY_STATUSES; % = Quality x 100 / Total Number of Leads).
  *   CPL / Target CPL      : Master PM Report v5 > "MTD Brand wise" column D (CPL) and column AB (Target CPL). Brand level; a leader or grand
  *                           total is the average of its brands' CPL weighted by Meta leads.
  *   TAT (turn-around time): Daily Brand-Wise TAT Source Sheet > "Source Data". Working time between "Created On" and "First Attempted
  *                           Call": working hours 10:00-19:00 IST (MTM.WORK_START / WORK_END), no Sundays or Master holidays; a lead created
  *                           outside working hours starts its clock at the next 10:00; target = Master Settings B18 (30 minutes).
- *   Assignee -> Sales Leader and lead brand -> report brand : the Master's Roster and Maps (same as the Performance tab).
+ *   Assignee -> Sales Leader and lead brand -> report brand : the Master's Roster and Maps (same as the Leader Performance tab).
  *
  * REGRESSION ANALYSIS (Dependent variable = Quality, Independent variable = TAT)
  *   Observation = one called, measured lead. Quality = 1 if the lead's Status is a Quality status, else 0. TAT = working hours to the
@@ -1170,7 +1452,7 @@ const MTM = {
 
 function refreshMtmTrends() {
   const ctx = loadContext_();                                   // Master settings, maps, CRM rows (read only)
-  const mtd = computePeriod_(ctx, PERIODS.MTD);                 // same numbers as the Performance tab (read only)
+  const mtd = computePeriod_(ctx, PERIODS.MTD);                 // same numbers as the Leader Performance tab (read only)
   const set = mtmSettings_(ctx);
   const tat = mtmTat_(ctx, set);
   const reg = mtmRegression_(tat.obs, set);                     // Quality ~ TAT (lead level, brand fixed effects)
@@ -1799,12 +2081,12 @@ function mtmWriteTrends_(out, ctx, set, V) {
   const T = V.tat.stats, crmPerf = V.crmTot, tq = V.total[li] ? V.total[li].q : 0;
   band(r, '  DATA CHECKS AND NOTES', '#455a64', '#ffffff', 11, 26);
   const checks = [
-    ['Number of Quality Leads: this tab vs Performance tab (MTD)', tq, V.quality, Math.abs(tq - V.quality) < 0.5 ? 'OK' : 'CHECK'],
-    ['Total Number of Leads: this tab vs Performance tab (MTD, Facebook CRM leads)', V.total[li] ? V.total[li].crm : 0, crmPerf, Math.abs((V.total[li] ? V.total[li].crm : 0) - crmPerf) < 0.5 ? 'OK' : 'CHECK'],
+    ['Number of Quality Leads: this tab vs Leader Performance tab (MTD)', tq, V.quality, Math.abs(tq - V.quality) < 0.5 ? 'OK' : 'CHECK'],
+    ['Total Number of Leads: this tab vs Leader Performance tab (MTD, Facebook CRM leads)', V.total[li] ? V.total[li].crm : 0, crmPerf, Math.abs((V.total[li] ? V.total[li].crm : 0) - crmPerf) < 0.5 ? 'OK' : 'CHECK'],
     ['TAT source rows read / created in ' + V.cur.label + ' up to the report date', T.rows, T.inMonth, ''],
-    ['Leads counted for TAT (Facebook, not Unassigned, brand shown) vs CRM Facebook leads (Performance)', T.counted, crmPerf,
+    ['Leads counted for TAT (Facebook, not Unassigned, brand shown) vs CRM Facebook leads (Leader Performance)', T.counted, crmPerf,
       Math.abs(T.counted - crmPerf) <= Math.max(25, crmPerf * 0.01) ? 'OK (small gap = leads reassigned or added after the Master was pasted)' : 'CHECK: differs by ' + inr_(T.counted - crmPerf)],
-    ['TAT leads not matched to a Performance row (leader or brand differs)', T.notMatched, '', T.notMatched <= Math.max(25, crmPerf * 0.01) ? 'OK' : 'CHECK'],
+    ['TAT leads not matched to a Leader Performance row (leader or brand differs)', T.notMatched, '', T.notMatched <= Math.max(25, crmPerf * 0.01) ? 'OK' : 'CHECK'],
     ['Leads measured for TAT / left out (outside the TAT window; 0 when every lead is measured)', T.eligible, T.outsideWindow, ''],
     ['Measured leads: called / not called although the clock ran out (a miss) / pending (clock not run yet) / first call before creation', T.called, (T.eligible - T.called) + ' / ' + T.pending + ' / ' + T.beforeCreated, ''],
     ['Regression leads vs called leads (should be equal)', R && R.ok ? R.n : 0, T.called, R && R.ok && R.n === T.called ? 'OK' : 'CHECK'],
@@ -1820,7 +2102,7 @@ function mtmWriteTrends_(out, ctx, set, V) {
     sh.setRowHeight(rr, 30);
   });
   const nr = r + 2 + checks.length + 1;
-  sh.getRange(nr, 1).setValue('Notes: ALL figures are MTD. Total Number of Leads, Quality Leads and Quality % are the Master CRM_Dump leads of the Performance tab. CPL is the brand CPL from the Master (MTD Brand wise, column D); brand and grand totals use the Meta-lead-weighted average. ' +
+  sh.getRange(nr, 1).setValue('Notes: ALL figures are MTD. Total Number of Leads, Quality Leads and Quality % are the Master CRM_Dump leads of the Leader Performance tab. CPL is the brand CPL from the Master (MTD Brand wise, column D); brand and grand totals use the Meta-lead-weighted average. ' +
     'The regression uses the lead Status in the TAT Source Sheet (a little fresher than the Master paste). It shows an association between slow first calls and lower Quality; it does not by itself prove that faster calls would raise Quality by exactly that amount. ' +
     'Months are saved on every refresh; the month-to-month view is on the MTM-Trends Dashboard.')
     .setFontStyle('italic').setFontColor('#78909c');
@@ -2068,7 +2350,7 @@ function mtmInsights_(V, set, TATMIN, brandOver, salesB, lqB) {
 
 /* ------------------------------ tab order ------------------------------ */
 
-/** Puts the two MTM tabs right after the Performance tabs; does not touch those tabs. */
+/** Puts the two MTM tabs right after the Leader Performance tabs; does not touch those tabs. */
 function mtmOrderTabs_(out) {
   const a = out.getSheetByName(MTM.TAB), b = out.getSheetByName(MTM.DASH_TAB);
   const base = [CFG.OUT_TAB, CFG.FTD_TAB, CFG.DASH_TAB, CFG.BRAND_TAB].filter(n => out.getSheetByName(n)).length;
