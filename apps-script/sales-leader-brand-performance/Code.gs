@@ -565,10 +565,12 @@ function leadFreqFromTat_(ctx) {
     }
     const out = { ok: true, MTD: {}, FTD: {} };
     const add = (o, r) => { const pk = norm_(r.leader) + '|' + norm_(r.brand); const m = o[pk] || (o[pk] = {}); m[r.src] = (m[r.src] || 0) + 1; };
+    const seenM = {}, seenF = {};                                    // each unique phone / e-mail counts once per Leader x Brand x Lead Source
     rows.forEach(r => {
       if (Object.keys(brandsOf[r.k]).length < 2) return;           // generated for one brand only
-      add(out.MTD, r);
-      if (r.w >= set.hiWall - MTM_DAY) add(out.FTD, r);
+      const u = r.k + '|' + norm_(r.leader) + '|' + norm_(r.brand) + '|' + r.src;
+      if (!seenM[u]) { seenM[u] = true; add(out.MTD, r); }
+      if (r.w >= set.hiWall - MTM_DAY && !seenF[u]) { seenF[u] = true; add(out.FTD, r); }
     });
     return out;
   } catch (e) {
