@@ -20,6 +20,9 @@
  *                         Master > Prep_Leads (Report Brand, Report Leader, In MTD = column I, In FTD = column J).
  *   Number of Quality Leads : those CRM leads whose Status (Master > CRM_Dump column A) is in QUALITY_STATUSES.
  *   Qualified Lead %    : (Number of Quality Leads x 100) / Lead Achieved: CRM.
+ *   Lead Frequency      : leads of the row that were also generated for another brand. A lead = the same phone number (last 10 digits of
+ *                         'Unique lead ID', the part before the _) in the Daily Brand-Wise TAT Source Sheet > Source Data; counted per
+ *                         Leader x Brand x Lead Source for the period (MTD / FTD), at most the row's CRM leads.
  *   Checks              : Master > MTD/FTD Brand wise (target, Meta leads, spend) and MTD/FTD Leader wise (column E, CRM).
  *
  * Brand rules (kept separate, never merged):
@@ -56,7 +59,7 @@ const CFG = {
                                // false = repeat the full brand figure on every leader-brand pair
   ALLOCATE_BASIS: 'REQUEST',   // how to split: 'REQUEST' = share of requested leads/day
                                //               'CRM'     = share of actual CRM leads
-  LEAD_ID_HEADERS: [],         // Lead Frequency: CRM_Dump column headers that hold the lead's e-mail / phone. [] = find them automatically (headers containing e-mail, phone or mobile)
+  LEAD_ID_HEADERS: ['Unique lead ID'], // Lead Frequency: column(s) of the TAT Source Sheet > Source Data that identify a lead: a phone number (optionally followed by _Brand) or an e-mail. Every column with this header is read
   CRM_RED_RULE: 'TARGET',      // CRM shown red when below: 'TARGET' = Lead Target | 'META' = Meta leads
   LEADER_ONCE: true,           // true = show each leader name once; false = repeat on every row
   EMAIL_TO:   'PASTE_RECIPIENT_EMAIL',   // "Send Email" button: who receives the report (add more with commas: 'a@x.com, b@x.com')
@@ -152,7 +155,7 @@ function onOpen() {
 /* ------------------------------ main entry ------------------------------ */
 
 function refreshPerformance() {
-  const ctx = loadContext_();                           // Master settings, maps, requirement, CRM rows (read once)
+  const ctx = loadContext_(true);                           // Master settings, maps, requirement, CRM rows (read once)
   const out = SpreadsheetApp.openById(CFG.OUT_SHEET_ID);
   const mtd = computePeriod_(ctx, PERIODS.MTD);
   const ftd = computePeriod_(ctx, PERIODS.FTD);
@@ -162,14 +165,14 @@ function refreshPerformance() {
   writePeriod_(out, brandView_(mtd));                   // Brand Performance: same data as Leader Performance, brand first
   buildDashboard_(out, ctx, mtd, ftd);
   orderTabs_(out);
-  if (!ctx.leadFreq.ok) out.toast('Lead Frequency is empty: the Master CRM_Dump has no lead e-mail / phone column (see CFG.LEAD_ID_HEADERS).', 'Performance', 10);
+  if (!ctx.leadFreq.ok) out.toast('Lead Frequency is empty: ' + (ctx.leadFreq.note || 'no lead id found') + ' (see CFG.LEAD_ID_HEADERS).', 'Performance', 10);
   out.toast('Refreshed: Master Dashboard, Leader Performance (MTD, ' + mtd.rows.length + ' rows), FTD Performance (' +
             ftd.rows.length + ' rows) and Brand Performance.', 'Performance', 6);
 }
 
 /** Refreshes only the Brand Performance tab (the other tabs are not touched). */
 function refreshBrandPerformance() {
-  const ctx = loadContext_();
+  const ctx = loadContext_(true);
   const out = SpreadsheetApp.openById(CFG.OUT_SHEET_ID);
   const mtd = computePeriod_(ctx, PERIODS.MTD);
   renameOldTabs_(out);
@@ -441,7 +444,7 @@ function improvementReport_(mtd, info) {
 
 /* ------------------------------ data loading ------------------------------ */
 
-function loadContext_() {
+function loadContext_(withFreq) {
   const master = SpreadsheetApp.openById(CFG.MASTER_ID);
   const tz = master.getSpreadsheetTimeZone();
   const fmt = (d, f) => Utilities.formatDate(d, tz, f);
@@ -486,74 +489,91 @@ function loadContext_() {
     pl     = master.getSheetByName('Prep_Leads').getRange(2, 1, nRows, 10).getValues();
   }
 
-  const leadFreq = leadFrequency_(crmSheet, nRows, pl, hidden);
-
   // Manual_Spend: A brand, B FTD date, C FTD leads, D FTD CPL, E MTD date, F MTD leads, G MTD CPL
   const manualRows = master.getSheetByName('Manual_Spend').getRange('A2:G60').getValues();
 
   // "FTD" is normally yesterday; EBG's Yesterday / This Month tabs are built on yesterday too
   const yesterday = fmt(new Date(Date.now() - 24 * 3600 * 1000), 'yyyy-MM-dd');
 
-  return {
+  const ctx = {
     master: master, ebgBook: SpreadsheetApp.openById(CFG.EBG_ID), fmt: fmt,
     reportDate: reportDate, days: days, divisor: divisor, hidden: hidden,
     acctBrand: acctBrand, acctNames: acctNames, sharedAcc: sharedAcc, sharedBrands: sharedBrands, sharedDef: sharedDef,
-    leadFreq: leadFreq, prep: prep, nRows: nRows, stCol: stCol, srcCol: srcCol, pl: pl, manualRows: manualRows,
+    leadFreq: { ok: false, note: 'not requested' }, prep: prep, nRows: nRows, stCol: stCol, srcCol: srcCol, pl: pl, manualRows: manualRows,
     ydayOk: fmt(reportDate, 'yyyy-MM-dd') === yesterday,
     exLead: new Set(CFG.EXCLUDE_LEADERS.map(norm_)),
     incSrc: new Set(CFG.CRM_SOURCES.map(norm_)),
     qualSet: new Set(CFG.QUALITY_STATUSES.map(normStatus_))
   };
+  if (withFreq) ctx.leadFreq = leadFreqFromTat_(ctx);      // Lead Frequency needs the TAT Source Sheet; only the refresh buttons ask for it
+  return ctx;
 }
 
 /**
- * Lead Frequency helper. A lead is identified by its e-mail address or phone number (CRM_Dump columns found by header name:
- * CFG.LEAD_ID_HEADERS, or any header containing e-mail / phone / mobile, except the assignee's). For every CRM_Dump row it returns how many
- * DIFFERENT report brands that lead (same e-mail or same phone) was generated for in the whole CRM_Dump. count[i] is row-aligned with CRM_Dump.
- * ok = false when the CRM_Dump has no such column.
+ * Lead Frequency (from the Daily Brand-Wise TAT Source Sheet > Source Data).
+ * A lead is identified by the phone number in 'Unique lead ID' (the part before the _; last 10 digits), or an e-mail if the column holds one.
+ * The brands of a lead = the different report brands that phone number appears under in the whole Source Data tab.
+ * For each period (MTD = 1st to the report date, FTD = the report date) every row whose lead sits under 2 or more brands is counted against its
+ * Leader x Brand x Lead Source. Returns { ok, MTD: {'leader|brand': {source: n}}, FTD: {...} }; ok = false (with a note) if the sheet or column is missing.
  */
-function leadFrequency_(crmSheet, nRows, pl, hidden) {
-  const none = { ok: false, cols: [], count: [] };
-  if (nRows < 1) return none;
-  const head = crmSheet.getRange(1, 1, 1, crmSheet.getLastColumn()).getValues()[0].map(norm_);
-  const want = CFG.LEAD_ID_HEADERS.map(norm_);
-  const cols = [];
-  head.forEach((h, i) => {
-    if (!h) return;
-    if (want.length ? want.indexOf(h) >= 0 : (/e-?mail|phone|mobile/.test(h) && h.indexOf('assignee') < 0)) cols.push(i);
-  });
-  if (!cols.length) return none;
-  const data = cols.map(c => crmSheet.getRange(2, c + 1, nRows, 1).getValues());
-  const keysOf = i => {
-    const ks = [];
-    data.forEach(d => {
-      const s = clean_(d[i][0]);
-      if (!s) return;
-      if (s.indexOf('@') >= 0) ks.push('e:' + s.toLowerCase());
-      else { const dg = s.replace(/\D/g, ''); if (dg.length >= 10) ks.push('p:' + dg.slice(-10)); }   // last 10 digits: +91 / 0 prefixes do not matter
+function leadFreqFromTat_(ctx) {
+  try {
+    const set = mtmSettings_(ctx);
+    const book = SpreadsheetApp.openById(MTM.TAT_SHEET_ID);
+    const sh = book.getSheetByName(MTM.TAT_TAB);
+    if (!sh || sh.getLastRow() < 2) return { ok: false, note: 'the TAT Source Sheet tab "' + MTM.TAT_TAB + '" has no data' };
+    const nRows = sh.getLastRow() - 1, tz = book.getSpreadsheetTimeZone();
+    const header = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(norm_);
+    const want = CFG.LEAD_ID_HEADERS.map(norm_);
+    const idCols = [];
+    header.forEach((h, i) => { if (want.indexOf(h) >= 0) idCols.push(i); });
+    if (!idCols.length) return { ok: false, note: 'no "' + CFG.LEAD_ID_HEADERS.join('" / "') + '" column in the TAT Source Sheet' };
+    const colOf = n => header.indexOf(norm_(n));
+    const need = ['Brand', 'Created On', 'Assignee emailid', 'Lead Source'];
+    for (let j = 0; j < need.length; j++) if (colOf(need[j]) < 0) return { ok: false, note: 'column "' + need[j] + '" is missing in the TAT Source Sheet' };
+    const read = c => sh.getRange(2, c + 1, nRows, 1).getValues();
+    const ids = idCols.map(read), cBrand = read(colOf('Brand')), cMail = read(colOf('Assignee emailid')),
+          cSrc = read(colOf('Lead Source')), cCreated = read(colOf('Created On'));
+    const keyOf = i => {
+      for (let j = 0; j < ids.length; j++) {
+        const s = clean_(ids[j][i][0]);
+        if (!s) continue;
+        if (s.indexOf('@') >= 0) return 'e:' + s.toLowerCase();
+        const dg = s.split('_')[0].replace(/\D/g, '');
+        if (dg.length >= 10) return 'p:' + dg.slice(-10);        // last 10 digits: +91 / 0 prefixes do not matter
+      }
+      return '';
+    };
+    const wall = d => {
+      const s = Utilities.formatDate(d, tz, 'yyyy-MM-dd HH:mm:ss');
+      return Date.UTC(+s.substr(0, 4), +s.substr(5, 2) - 1, +s.substr(8, 2), +s.substr(11, 2), +s.substr(14, 2), +s.substr(17, 2));
+    };
+    const brandsOf = {}, rows = [];
+    for (let i = 0; i < nRows; i++) {
+      const k = keyOf(i);
+      if (!k) continue;
+      const brand = mtmBrand_(set, cBrand[i][0]);
+      if (brand === 'Unattributed' || ctx.hidden.has(norm_(brand))) continue;
+      (brandsOf[k] = brandsOf[k] || {})[norm_(brand)] = true;
+      const cd = cCreated[i][0];
+      if (!(cd instanceof Date)) continue;
+      const w = wall(cd);
+      if (w < set.loWall || w >= set.hiWall) continue;
+      const leader = mtmLeader_(set, cMail[i][0]);
+      if (ctx.exLead.has(norm_(leader))) continue;
+      rows.push({ k: k, leader: leader, brand: brand, src: canonSource_(cSrc[i][0]), w: w });
+    }
+    const out = { ok: true, MTD: {}, FTD: {} };
+    const add = (o, r) => { const pk = norm_(r.leader) + '|' + norm_(r.brand); const m = o[pk] || (o[pk] = {}); m[r.src] = (m[r.src] || 0) + 1; };
+    rows.forEach(r => {
+      if (Object.keys(brandsOf[r.k]).length < 2) return;           // generated for one brand only
+      add(out.MTD, r);
+      if (r.w >= set.hiWall - MTM_DAY) add(out.FTD, r);
     });
-    return ks;
-  };
-  // A lead can show up with its e-mail on one row and its phone on another: keys that appear together on a row are joined (union-find),
-  // so every row of the same person ends in the same group.
-  const parent = {};
-  const find = k => { while (parent[k] !== k) { parent[k] = parent[parent[k]]; k = parent[k]; } return k; };
-  const rowKeys = [];
-  for (let i = 0; i < nRows; i++) {
-    const ks = keysOf(i);
-    rowKeys.push(ks);
-    ks.forEach(k => { if (!(k in parent)) parent[k] = k; });
-    for (let j = 1; j < ks.length; j++) parent[find(ks[j])] = find(ks[0]);
+    return out;
+  } catch (e) {
+    return { ok: false, note: String(e && e.message || e) };
   }
-  const seen = {};                                                   // group -> brands the lead was generated for
-  for (let i = 0; i < nRows; i++) {
-    if (!rowKeys[i].length) continue;
-    const b0 = clean_(pl[i][0]), b = b0 ? norm_(BRAND_FIX[norm_(b0)] || b0) : '';
-    if (!b || hidden.has(b)) continue;
-    (seen[find(rowKeys[i][0])] = seen[find(rowKeys[i][0])] || {})[b] = true;
-  }
-  const count = rowKeys.map(ks => ks.length ? Object.keys(seen[find(ks[0])] || {}).length : 0);
-  return { ok: true, cols: cols.map(c => head[c]), count: count };
 }
 
 /* ------------------------------ one period (MTD or FTD) ------------------------------ */
@@ -607,10 +627,13 @@ function computePeriod_(ctx, P) {
     const p = pairMap[key];
     p.src[s]++;
     p.crm++;
-    if (ctx.leadFreq.ok && ctx.leadFreq.count[i] > 1) p.fsrc[s]++;      // this lead was also generated for another brand
     if (qualSet.has(normStatus_(ctx.stCol[i][0]))) { p.qsrc[s]++; p.quality++; }
   }
   const pairs = Object.keys(pairMap).map(k => pairMap[k]);
+  if (ctx.leadFreq.ok) pairs.forEach(p => {                  // Lead Frequency: leads also generated for another brand (TAT Source Sheet), never more than the row's CRM leads
+    const f = (ctx.leadFreq[P.key] || {})[norm(p.leader) + '|' + norm(p.brand)] || {};
+    SOURCES.forEach(s => { p.fsrc[s] = Math.min(f[s] || 0, p.src[s]); });
+  });
   const crmOnlyPairs = pairs.filter(p => p.crm > 0 && !p.perDay && !p.target && !p.monthlyBudget).length;
 
   // ---- Master Brand wise tab: B brand, E target, R Spend, S Meta Leads, U CRM Leads (checks, MASTER source)
@@ -1045,7 +1068,7 @@ function applyStyle_(sh, R, lay) {
   sh.getRange(23, SC, 1, 2).setBackground(gd === 0 ? '#c8e6c9' : '#ffcdd2');
   sh.getRange(INFO_ROWS, SC, 1, 2).setBackground(R.info[INFO_ROWS - 1][1] === 'OK' ? '#c8e6c9' : '#ffcdd2');
   sh.getRange(KEY_ROW, SC)
-    .setValue('Colour key: CRM leads in bold red = below target; Meta Spent in bold red = over Budget; Lead Achieved META: green = at/above target, orange = 50-99%, red = below 50%. Qualified Lead % = Number of Quality Leads x 100 / CRM leads. Target, Budget and Meta show once per leader-brand pair. Lead Frequency = leads of the row that were also generated for another brand (same e-mail or phone in the CRM_Dump).')
+    .setValue('Colour key: CRM leads in bold red = below target; Meta Spent in bold red = over Budget; Lead Achieved META: green = at/above target, orange = 50-99%, red = below 50%. Qualified Lead % = Number of Quality Leads x 100 / CRM leads. Target, Budget and Meta show once per leader-brand pair. Lead Frequency = leads of the row that were also generated for another brand (same phone number in the TAT Source Sheet).')
     .setFontStyle('italic').setFontColor('#546e7a');
 
   // Per-brand check block
