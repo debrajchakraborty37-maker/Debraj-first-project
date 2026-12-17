@@ -15,7 +15,9 @@ Menu **Performance**: Refresh data, Refresh Brand Performance, Refresh MTM-Trend
 - Tabs: **Leader Performance** (MTD; was called "Performance", renamed automatically on refresh), **FTD Performance**, **Master Dashboard**, **Brand Performance** (same rows, Brand first), **MTM-Trends** and **MTM-Trends Dashboard**.
 - Sources: Master PM Report (Settings, Maps, Prep_Req, Prep_Leads, CRM_Dump, MTD/FTD Brand and Leader wise, Manual_Spend) and EBG Ad Accounts (This Month, Yesterday). The header comment of `Code.gs` lists every column used.
 - Definitions: **CRM leads = Facebook-source leads only** (the Master brand tab counts all sources, so the two differ on purpose). Quality leads = status in `QUALITY_STATUSES`. Budget (MTD) = monthly budget x MTD days / 30. Meta leads and spend per sales leader are the brand total split by requested leads per day (Meta does not record the leader), so **leader-level spend is an allocation, not a leader decision**.
+- A brand with Meta spend but **no requirement this month** is split across its rows by CRM lead share (then equally), so its spend is never dropped. A tie-out check ("Meta spend and leads of every brand are in the table") turns red if any brand's EBG spend still cannot be placed.
 - Brand rules: the two Daewoo brands (Aryan and ShootOrder) are never merged. One Meta ad account is shared by two brands and is split with the Master's Manual_Spend entry.
+- `REMOVE_TABS` deletes an old tab on refresh only if its cell A1 reads "Sales Leader Name" (used for the leftover old copy `Sheet2`).
 - Red alerts on Leader Performance: CRM leads bold red when below the Lead Target; Meta Spent bold red when above the Budget.
 
 ### Send Email report (design decisions)
@@ -24,6 +26,7 @@ Menu **Performance**: Refresh data, Refresh Brand Performance, Refresh MTM-Trend
 - Brand cases: **Pause** (over MTD budget and target already met), **Cost efficiency** (over budget and short on leads), **Fix conversion, tracking, creative** (short on leads, under budget), **Budget can close the gap** (only when cost per CRM lead is within target and the budget left buys the missing leads).
 - **CPL = Meta spend / Meta leads** (same as the Master). **Cost per CRM lead = Meta spend / CRM Facebook leads.** Target CPL = monthly budget / monthly lead target. If 25% or more of Meta leads (`EMAIL_SYNC_GAP`) never reach the CRM as Facebook leads, the action is "fix tracking and sync" (owner: CRM team plus the sales leaders), not "spend more".
 - Defaults in `CFG`: owner of spend actions `OWNER_SPEND`, tracking owner `OWNER_CRM`, due dates `DUE_PAUSE_DAYS` (today) and `DUE_FIX_DAYS` (3 days). Recipients in `EMAIL_TO` (one address for now; more can be added with commas).
+- A brand with CRM leads but **no Meta spend or leads linked** (ad account missing in the Master Maps) is labelled "Ad account not linked" and owned by the CRM team (check the mapping), not "fix creative".
 - Sent from the Google account that clicks the button; first click asks to allow sending e-mail.
 
 ## Sheet 2: Sales Leader Performance tracker (code NOT stored here)

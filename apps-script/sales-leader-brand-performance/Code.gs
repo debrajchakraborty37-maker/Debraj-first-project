@@ -43,7 +43,7 @@ const CFG = {
   BRAND_TAB:    'Brand Performance',                             // MTD tab with Brand in column A and Sales Leader in column B
   DASH_TAB:     'Master Dashboard',                              // dashboard tab
   RENAME_TABS:  { 'Performance': 'Leader Performance' },         // old tab name -> new name: renamed on refresh when the old tab exists and the new one does not
-  REMOVE_TABS:  [],                                              // tabs deleted on refresh (only if cell A1 reads "Sales Leader Name"); none now
+  REMOVE_TABS:  ['Sheet2'],                                      // tabs deleted on refresh (only if cell A1 reads "Sales Leader Name"): Sheet2 is an old copy of the Leader Performance layout
   MASTER_ID:    'PASTE_MASTER_PM_REPORT_SHEET_ID',  // Master PM Report v5
   EBG_ID:       'PASTE_EBG_AD_ACCOUNTS_SHEET_ID',  // EBG Ad Accounts
   META_SOURCE:  'EBG',                       // 'EBG' = Meta leads/spend from EBG tabs | 'MASTER' = Master > MTD/FTD Brand wise
@@ -269,7 +269,8 @@ function improvementReport_(mtd, info) {
     if (f.over && !f.lowLeads) kind = 'PAUSE';                         // over budget because it over-delivered (or has no lead target)
     else if (f.over && f.lowLeads) kind = 'EFFICIENCY';                // over budget and short on leads
     else if (f.lowLeads) kind = (cplCrm && tcpl && cplCrm <= tcpl && buy >= need) ? 'SCALE' : 'LOWLEADS';
-    return Object.assign({}, a, { f: f, kind: kind, noTarget: !(a.target > 0), mT: mT, mB: mB, meta: meta, cpl: cpl, cplCrm: cplCrm, notInCrm: notInCrm, tcpl: tcpl, need: need, room: room, buy: buy,
+    const unlinked = !(meta > 0) && !(a.spend > 0) && a.crm > 0;       // CRM leads but no Meta spend or leads linked to this brand (ad account not mapped)
+    return Object.assign({}, a, { f: f, kind: kind, unlinked: unlinked, noTarget: !(a.target > 0), mT: mT, mB: mB, meta: meta, cpl: cpl, cplCrm: cplCrm, notInCrm: notInCrm, tcpl: tcpl, need: need, room: room, buy: buy,
                                   perDayNow: perDayNow, perDayNeed: perDayNeed });
   };
   const byBrand = aggregate_(mtd.pairRows, 'brand').map(enrich);
@@ -331,14 +332,15 @@ function improvementReport_(mtd, info) {
       (a.buy < a.need ? ', so more spend will not close the gap.' : ', but the cost per CRM lead is above target, so more spend would be inefficient.') : '';
     let fix;
     if (!(a.meta > 0) && !(a.crm > 0)) fix = 'No leads recorded: check the ad account link and tracking first.';
+    else if (a.unlinked) fix = 'Meta spend and leads are not linked to this brand, so its cost cannot be judged: check the ad account mapping (Maps) first.';
     else if (syncBig && cplOk) fix = 'Cost per Meta lead is within target; the gap is leads not reaching the CRM. Fix tracking and sync first, not budget.';
     else if (syncBig) fix = 'Fix tracking and sync, and bring CPL to target (creative, targeting), not budget.';
     else if (cplOk) fix = 'The budget left cannot cover the gap: review the target or budget.';
     else fix = 'Fix creative, targeting and conversion, not budget.';
     const own = [];
     if (ld.length) own.push('Sales: ' + ld.join(', '));
-    if (syncBig) own.push('CRM: ' + esc_(CFG.OWNER_CRM));
-    if (!(syncBig && cplOk)) own.push('Marketing: ' + esc_(CFG.OWNER_SPEND));
+    if (syncBig || a.unlinked) own.push('CRM: ' + esc_(CFG.OWNER_CRM));
+    if (!a.unlinked && !(syncBig && cplOk)) own.push('Marketing: ' + esc_(CFG.OWNER_SPEND));
     actions.push({ kind: 'LOWLEADS', due: info.dueFix, owner: own.join('<br>'),
       text: '<b>' + esc_(a.name) + ':</b> short by ' + inr_(a.f.gap) + ' leads; ' + bits.join('; ') + '. ' + (room ? room + ' ' : '') + fix });
   });
@@ -354,7 +356,8 @@ function improvementReport_(mtd, info) {
   const tdW = (v, bold) => '<td style="padding:6px 8px;border-bottom:1px solid #e0e0e0;font-size:12px;vertical-align:top;text-align:left;' + (bold ? 'font-weight:bold;' : '') + '">' + v + '</td>';
   const h3 = t => '<h3 style="margin:18px 0 6px;font-size:14px;color:#0d47a1">' + t + '</h3>';
   const more = (n, what) => n > 0 ? '<p style="margin:4px 0 0;font-size:12px;color:#666">+ ' + n + ' more ' + what + ': see the Leader Performance tab.</p>' : '';
-  const tagOf = k => '<span style="color:' + EMAIL_CASES[k].color + ';font-weight:bold">' + EMAIL_CASES[k].label + '</span>';
+  const caseLabel = a => (a.kind === 'LOWLEADS' && a.unlinked) ? 'Ad account not linked' : EMAIL_CASES[a.kind].label;
+  const tagOf = a => '<span style="color:' + ((a.kind === 'LOWLEADS' && a.unlinked) ? '#455a64' : EMAIL_CASES[a.kind].color) + ';font-weight:bold">' + caseLabel(a) + '</span>';
   const cap = (list, n) => list.slice(0, n).map(a => esc_(a.name)).join(', ') + (list.length > n ? ' and ' + (list.length - n) + ' more' : '');
 
   const bullets = [];
@@ -385,7 +388,7 @@ function improvementReport_(mtd, info) {
         td(a.f.lowLeads ? inr_(a.f.gap) : '-', a.f.lowLeads) + td(a.budget > 0 ? lakh_(a.budget) : '-') + td(lakh_(a.spend), a.f.over) +
         td(a.budget > 0 ? Math.round(a.spend * 100 / a.budget) + '%' : '-', a.f.over) +
         td((a.cpl ? rs(a.cpl) : '-') + ' / ' + (a.tcpl ? rs(a.tcpl) : '-'), a.cpl && a.tcpl && a.cpl > a.tcpl) +
-        td(a.cplCrm ? rs(a.cplCrm) : '-', a.cplCrm && a.tcpl && a.cplCrm > a.tcpl) + td(tagOf(a.kind), false, true) + '</tr>').join('') + '</table>' +
+        td(a.cplCrm ? rs(a.cplCrm) : '-', a.cplCrm && a.tcpl && a.cplCrm > a.tcpl) + td(tagOf(a), false, true) + '</tr>').join('') + '</table>' +
       more(fb.length - MAX, 'brands')
     : '<p style="margin:0;font-size:13px">Nothing flagged: all brands are on or above target and within budget.</p>');
 
@@ -411,7 +414,7 @@ function improvementReport_(mtd, info) {
     '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#222;line-height:1.5;max-width:880px">' +
     '<p>Dear Team,</p><p>Here is where the month lands and what needs to be done.</p>' + box + actHtml + brandTable + leaderTable + pairTable +
     '<p style="font-size:11px;color:#777;margin:14px 0 0">How to read: Pause = over the MTD budget with the lead target already met. Cost efficiency = over the MTD budget and short on leads. ' +
-    'Fix conversion, tracking, creative = short on leads and CPL above target (or the budget left cannot close the gap). Budget can close the gap = CPL within target and the budget left buys the missing leads. ' +
+    'Fix conversion, tracking, creative = short on leads and CPL above target (or the budget left cannot close the gap). Budget can close the gap = CPL within target and the budget left buys the missing leads. Ad account not linked = CRM leads but no Meta spend or leads linked to the brand (check the mapping). ' +
     'Month figures = MTD scaled to the days in the month; target CPL = monthly budget / monthly lead target; CPL = Meta spend / Meta leads (as in the Master; Meta counts all lead sources); cost per CRM lead = Meta spend / CRM (Facebook) leads. ' +
     'Source: SALES LEADER_BRAND_PERFORMANCE (Master PM Report v5 and EBG Ad Accounts).</p>' +
     '<p style="margin-top:16px">Best Regards,<br>CRM Team</p></div>';
@@ -422,7 +425,7 @@ function improvementReport_(mtd, info) {
     (monthTarget > 0 ? 'Month-end projection: ~' + inr_(projCrm) + ' CRM leads vs full-month target ' + inr_(monthTarget) + (gapM > 0.5 ? ' (gap ~' + inr_(gapM) + ')' : ' (on track)') + '\n' : '') +
     bullets.map(x => ' * ' + strip(x)).join('\n') + '\n' + strip(defn) +
     '\n\nACTIONS NEEDED\n' + (actions.length ? shownA.map((a, i) => (i + 1) + '. ' + strip(a.text) + '\n   Owner: ' + strip(a.owner) + ' | By when: ' + a.due).join('\n') : ' - None') +
-    '\n\n1. Brand-wise\n' + (fb.length ? fb.slice(0, MAX).map(a => ' - ' + a.name + ': ' + EMAIL_CASES[a.kind].label + ' | leads ' + inr_(a.crm) + ' of ' + inr_(a.target) + ', spent ' + lakh_(a.spend) +
+    '\n\n1. Brand-wise\n' + (fb.length ? fb.slice(0, MAX).map(a => ' - ' + a.name + ': ' + caseLabel(a) + ' | leads ' + inr_(a.crm) + ' of ' + inr_(a.target) + ', spent ' + lakh_(a.spend) +
       ' of ' + lakh_(a.budget) + ', CPL ' + (a.cpl ? rs(a.cpl) : '-') + ' / ' + (a.tcpl ? rs(a.tcpl) : '-') + ', cost per CRM lead ' + (a.cplCrm ? rs(a.cplCrm) : '-')).join('\n') : ' - Nothing flagged') +
     '\n\n2. Sales Leader-wise (leads only)\n' + (shortL.length ? shortL.slice(0, MAX).map(tline).join('\n') : ' - None short') + (metL.length ? '\n Met requirement: ' + cap(metL, 12) : '') +
     '\n\n3. Sales Leader x Brand: top lead gaps\n' + (shortP.length ? shortP.slice(0, 5).map(tline).join('\n') : ' - None short') + (metP.length ? '\n Met requirement (' + metP.length + '): ' + cap(metP, 8) : '') +
@@ -652,11 +655,15 @@ function computePeriod_(ctx, P) {
     brandReq[k] = (brandReq[k] || 0) + p.perDay;
     brandCrm[k] = (brandCrm[k] || 0) + p.crm;
   });
+  const brandPairs = {};
+  pairs.forEach(p => { const k = norm(p.brand); brandPairs[k] = (brandPairs[k] || 0) + 1; });
   const shareOf = p => {
     if (!CFG.ALLOCATE_META) return 1;
     const k = norm(p.brand);
     if (CFG.ALLOCATE_BASIS === 'CRM' && brandCrm[k]) return p.crm / brandCrm[k];
-    return brandReq[k] ? p.perDay / brandReq[k] : 0;
+    if (brandReq[k]) return p.perDay / brandReq[k];          // normal case: share of requested leads per day
+    if (brandCrm[k]) return p.crm / brandCrm[k];             // brand with no requirement this month: share of its CRM leads, so its spend is not lost
+    return 1 / brandPairs[k];                                // no requirement and no CRM leads: split equally between its rows
   };
   const pairRows = pairs.map(p => {
     const m = metaUsed[norm(p.brand)] || { spend: 0, leads: 0 };
@@ -782,6 +789,8 @@ function computePeriod_(ctx, P) {
   chk.push(['Not on Maps / excluded (EBG)', otherNames.join('; '), other.spend, '', '', other.leads, '', '', '', '', '', 'Left out of the Master']);
 
   // ---- Check statuses for the dashboard
+  const usedSpendAll = metaOrder.reduce((t, k) => t + (metaUsed[k] ? metaUsed[k].spend : 0), 0);    // what EBG says each brand spent
+  const usedLeadsAll = metaOrder.reduce((t, k) => t + (metaUsed[k] ? metaUsed[k].leads : 0), 0);
   const checks = [
     { label: 'Lead target ties to Master', ok: Math.abs(totals.target - masterTotal.target) <= 0.5,
       detail: inr_(totals.target) + ' vs Master ' + inr_(masterTotal.target) },
@@ -794,7 +803,9 @@ function computePeriod_(ctx, P) {
     { label: 'Report date = yesterday (EBG period matches)', ok: ctx.ydayOk,
       detail: 'Report date ' + fmt(reportDate, 'dd-MMM-yyyy') },
     { label: 'Shared ad account split found in Manual_Spend', ok: !splitNotes.some(s => s.indexOf('no Manual_Spend') === 0),
-      detail: splitNotes.join('; ') || 'None' }
+      detail: splitNotes.join('; ') || 'None' },
+    { label: 'Meta spend and leads of every brand are in the table (EBG used vs table)', ok: Math.abs(usedSpendAll - totals.spend) <= 1 && Math.abs(usedLeadsAll - totals.meta) <= 0.5,
+      detail: 'Spend Rs ' + inr_(totals.spend) + ' in table vs Rs ' + inr_(usedSpendAll) + ' used; leads ' + inr_(totals.meta) + ' vs ' + inr_(usedLeadsAll) }
   ];
 
   return { P: P, rows: rows, rowInfo: rowInfo, pairRows: pairRows, totals: totals, totalQualPct: totalQualPct,
