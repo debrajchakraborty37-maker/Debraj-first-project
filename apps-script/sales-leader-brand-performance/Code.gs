@@ -877,6 +877,7 @@ function computePeriod_(ctx, P) {
     if (brandCrm[k]) return p.crm / brandCrm[k];             // brand with no requirement this month: share of its CRM leads, so its spend is not lost
     return 1 / brandPairs[k];                                // no requirement and no CRM leads: split equally between its rows
   };
+  if (tatMeta) pairs.forEach(p => { p.metaN = Math.max(p.metaN, p.crm); });   // every CRM Facebook lead is a Meta lead: a leader's Meta leads can never be fewer than the leader's CRM leads
   const brandMetaN = {};
   pairs.forEach(p => { const k = norm(p.brand); brandMetaN[k] = (brandMetaN[k] || 0) + p.metaN; });
   const metaShareOf = p => {                                 // Meta spend share of a pair when the leaders' own Meta leads are known
