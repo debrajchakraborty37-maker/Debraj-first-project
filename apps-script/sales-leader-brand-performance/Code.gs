@@ -59,8 +59,15 @@ const CFG = {
   EXCLUDE_LEADERS: ['Unassigned'],           // leaders left out of the tables (add more names if needed)
   ALLOCATE_META: true,         // true  = split each brand's Meta leads/spend across its leaders (totals stay exact)
                                // false = repeat the full brand figure on every leader-brand pair
-  ALLOCATE_BASIS: 'REQUEST',   // how to split: 'REQUEST' = share of requested leads/day
+  ALLOCATE_BASIS: 'REQUEST',   // how to split (only if the TAT Source Sheet cannot be read): 'REQUEST' = share of requested leads/day
                                //               'CRM'     = share of actual CRM leads
+  META_BY_LEADER: true,        // true  = Lead Achieved: META of a Sales Leader = the Meta-platform leads (Facebook Lead ID / Facebook Ad Set ID in the TAT Source Sheet, or Lead Source Facebook)
+                               //         assigned to that leader for that brand in the period. Meta leads of the brand that are not assigned to any leader are shown on the row
+                               //         CFG.NO_LEADER_LABEL, so the brand total still ties to the EBG Ad Accounts sheet
+                               // false = old method: split the brand's Meta leads across its leaders by ALLOCATE_BASIS
+  SPEND_BASIS: 'META',         // how the brand's Meta spend is split across its leaders when META_BY_LEADER is on: 'META' = share of the leaders' Meta leads (CPL stays meaningful)
+                               //                                                                               'REQUEST' = old split by requested leads/day
+  NO_LEADER_LABEL: 'Meta leads not in CRM (no leader)',  // row of the Meta leads of a brand that no Sales Leader has (the lead never reached the CRM)
   LEAD_ID_HEADERS: ['Unique lead ID'], // Lead Frequency: column(s) of the TAT Source Sheet > Source Data that identify a lead: a phone number (optionally followed by _Brand) or an e-mail. Every column with this header is read
   CRM_RED_RULE: 'TARGET',      // CRM shown red when below: 'TARGET' = Lead Target | 'META' = Meta leads
   LEADER_ONCE: true,           // true = show each leader name once; false = repeat on every row
@@ -119,7 +126,7 @@ function zeroSrc_() {
 }
 
 function newPair_(leader, brand) {
-  return { leader, brand, target: 0, perDay: 0, monthlyBudget: 0, crm: 0, quality: 0,
+  return { leader, brand, target: 0, perDay: 0, monthlyBudget: 0, crm: 0, quality: 0, metaN: 0,
            src: zeroSrc_(), qsrc: zeroSrc_(), fsrc: zeroSrc_() };
 }
 
@@ -606,22 +613,32 @@ function leadFreqFromTat_(ctx) {
       const s = Utilities.formatDate(d, tz, 'yyyy-MM-dd HH:mm:ss');
       return Date.UTC(+s.substr(0, 4), +s.substr(5, 2) - 1, +s.substr(8, 2), +s.substr(11, 2), +s.substr(14, 2), +s.substr(17, 2));
     };
+    // Meta leads per Sales Leader: a Meta lead = a row with a Facebook Lead ID or Facebook Ad Set ID, or with Lead Source Facebook (counted per row, like the CRM column)
+    const iF = colOf('Facebook Lead ID'), iA = colOf('Facebook Ad Set ID');
+    const cFL = iF >= 0 ? read(iF) : null, cFA = iA >= 0 ? read(iA) : null;
+    const isMeta = i => (cFL && clean_(cFL[i][0]) !== '') || (cFA && clean_(cFA[i][0]) !== '') || canonSource_(cSrc[i][0]) === 'Facebook';
+    const meta = { MTD: {}, FTD: {} };
+    const addMeta = (o, leader, brand) => {
+      const pk = norm_(leader) + '|' + norm_(brand);
+      (o[pk] = o[pk] || { leader: leader, brand: brand, n: 0 }).n++;
+    };
     const brandsOf = {}, rows = [];
     for (let i = 0; i < nRows; i++) {
       const k = keyOf(i);
-      if (!k) continue;
       const brand = mtmBrand_(set, cBrand[i][0]);
-      if (brand === 'Unattributed' || ctx.hidden.has(norm_(brand))) continue;
-      (brandsOf[k] = brandsOf[k] || {})[norm_(brand)] = brand;
+      const okBrand = brand !== 'Unattributed' && !ctx.hidden.has(norm_(brand));
+      if (k && okBrand) (brandsOf[k] = brandsOf[k] || {})[norm_(brand)] = brand;
       const cd = cCreated[i][0];
-      if (!(cd instanceof Date)) continue;
+      if (!okBrand || !(cd instanceof Date)) continue;
       const w = wall(cd);
       if (w < set.loWall || w >= set.hiWall) continue;
       const leader = mtmLeader_(set, cMail[i][0]);
       if (ctx.exLead.has(norm_(leader))) continue;
+      if (isMeta(i)) { addMeta(meta.MTD, leader, brand); if (w >= set.hiWall - MTM_DAY) addMeta(meta.FTD, leader, brand); }
+      if (!k) continue;
       rows.push({ k: k, leader: leader, brand: brand, src: canonSource_(cSrc[i][0]), w: w, q: cStat ? ctx.qualSet.has(normStatus_(cStat[i][0])) : false });
     }
-    const out = { ok: true, MTD: {}, FTD: {} };
+    const out = { ok: true, MTD: {}, FTD: {}, meta: meta };
     const add = (o, r) => { const pk = norm_(r.leader) + '|' + norm_(r.brand); const m = o[pk] || (o[pk] = {}); m[r.src] = (m[r.src] || 0) + 1; };
     const seenM = {}, seenF = {};                                    // each unique phone / e-mail counts once per Leader x Brand x Lead Source
     rows.forEach(r => {
@@ -739,6 +756,13 @@ function computePeriod_(ctx, P) {
     p.crm++;
     if (qualSet.has(normStatus_(ctx.stCol[i][0]))) { p.qsrc[s]++; p.quality++; }
   }
+  // ---- Meta leads per Leader x Brand (TAT Source Sheet): only the leader's own Meta-platform leads
+  const tatMeta = CFG.META_BY_LEADER && ctx.leadFreq.ok && ctx.leadFreq.meta ? ctx.leadFreq.meta[P.key] : null;
+  if (tatMeta) Object.keys(tatMeta).forEach(pk => {
+    const x = tatMeta[pk];
+    if (!pairMap[pk]) pairMap[pk] = newPair_(x.leader, x.brand);
+    pairMap[pk].metaN = x.n;
+  });
   const pairs = Object.keys(pairMap).map(k => pairMap[k]);
   if (ctx.leadFreq.ok) pairs.forEach(p => {                  // Lead Frequency: leads also generated for another brand (TAT Source Sheet), never more than the row's CRM leads
     const f = (ctx.leadFreq[P.key] || {})[norm(p.leader) + '|' + norm(p.brand)] || {};
@@ -853,17 +877,36 @@ function computePeriod_(ctx, P) {
     if (brandCrm[k]) return p.crm / brandCrm[k];             // brand with no requirement this month: share of its CRM leads, so its spend is not lost
     return 1 / brandPairs[k];                                // no requirement and no CRM leads: split equally between its rows
   };
+  const brandMetaN = {};
+  pairs.forEach(p => { const k = norm(p.brand); brandMetaN[k] = (brandMetaN[k] || 0) + p.metaN; });
+  const metaShareOf = p => {                                 // Meta spend share of a pair when the leaders' own Meta leads are known
+    const k = norm(p.brand);
+    return CFG.SPEND_BASIS === 'META' && brandMetaN[k] > 0 ? p.metaN / brandMetaN[k] : shareOf(p);
+  };
   const pairRows = pairs.map(p => {
     const m = metaUsed[norm(p.brand)] || { spend: 0, leads: 0 };
-    const share = shareOf(p);
+    const share = tatMeta ? metaShareOf(p) : shareOf(p);
     return { leader: p.leader, brand: p.brand, target: p.target,
              budget: p.monthlyBudget * budgetMult,
-             metaLeads: m.leads * share, metaSpend: m.spend * share,
-             crm: p.crm, quality: p.quality, src: p.src, qsrc: p.qsrc, fsrc: p.fsrc };
+             metaLeads: tatMeta ? p.metaN : m.leads * share, metaSpend: m.spend * share,
+             crm: p.crm, quality: p.quality, src: p.src, qsrc: p.qsrc, fsrc: p.fsrc, noLeader: false };
+  });
+  // Meta leads (and spend) of a brand that no Sales Leader has: one extra row per brand, so every brand total still ties to the EBG Ad Accounts sheet
+  let metaNoLeader = 0;
+  if (tatMeta) metaOrder.forEach(k => {
+    const m = metaUsed[k] || { spend: 0, leads: 0 };
+    const grp = pairRows.filter(p => norm(p.brand) === k);
+    const remL = Math.max(Math.round(m.leads) - grp.reduce((t, p) => t + p.metaLeads, 0), 0);
+    const remS = Math.max(m.spend - grp.reduce((t, p) => t + p.metaSpend, 0), 0);
+    if (remL < 1 && remS < 0.5) return;
+    const nm = (meta[k] || ebgBrand[k] || {}).name || (grp[0] && grp[0].brand) || k;
+    metaNoLeader += remL;
+    pairRows.push({ leader: CFG.NO_LEADER_LABEL, brand: nm, target: 0, budget: 0, metaLeads: remL, metaSpend: remS,
+                    crm: 0, quality: 0, src: zeroSrc_(), qsrc: zeroSrc_(), fsrc: zeroSrc_(), noLeader: true });
   });
 
   // Whole-number Meta leads: round each pair's share, keeping each brand's total exact
-  if (CFG.ALLOCATE_META) {
+  if (CFG.ALLOCATE_META && !tatMeta) {
     const byBrand = {};
     pairRows.forEach(p => { (byBrand[norm(p.brand)] = byBrand[norm(p.brand)] || []).push(p); });
     Object.keys(byBrand).forEach(k => {
@@ -961,7 +1004,8 @@ function computePeriod_(ctx, P) {
     ['Leaders where CRM count differs from Master ' + P.leaderTab, leaderDiffCount],
     ['Number of Quality Leads (this table, of the CRM leads above)', totals.quality],
     ['Qualified Lead % (Quality x 100 / CRM, this table)', totalQualPct],
-    ['Report date = yesterday (EBG period matches)', ctx.ydayOk ? 'OK' : 'CHECK: report date is not yesterday']
+    ['Report date = yesterday (EBG period matches)', ctx.ydayOk ? 'OK' : 'CHECK: report date is not yesterday'],
+    [tatMeta ? 'Meta leads on the row "' + CFG.NO_LEADER_LABEL + '" (not assigned to a leader)' : 'Meta leads per leader', tatMeta ? metaNoLeader : 'Old split of the brand total (TAT Source Sheet not available)']
   ];
 
   // ---- Per-brand check: EBG (used) vs Master vs CRM
@@ -1045,6 +1089,7 @@ function writePeriod_(out, R) {
   sh.getRange(16, SC + 1, 4, 1).setNumberFormat('#,##0');
   sh.getRange(23, SC + 1, 2, 1).setNumberFormat('#,##0');
   sh.getRange(25, SC + 1, 1, 1).setNumberFormat('0.0"%"');
+  sh.getRange(INFO_ROWS + 1, SC + 1, 1, 1).setNumberFormat('#,##0');
 
   // Per-brand check (N30 onward)
   const chkHead = ['Brand', 'Meta ad account(s)',
@@ -1168,6 +1213,7 @@ function applyStyle_(sh, R, lay) {
   sh.getRange(5, SC, 1, 2).setBackground('#006064').setFontColor('#ffffff').setFontWeight('bold');
   for (let r = 6; r <= INFO_ROWS; r++) sh.getRange(r, SC, 1, 2).setBackground(r % 2 ? '#f5f5f5' : '#ffffff');
   sh.getRange(1, SC, INFO_ROWS, 2).setBorder(true, true, true, true, true, true, '#cfd8dc', SOLID);
+  sh.getRange(INFO_ROWS + 1, SC, 1, 2).setBackground('#ffffff').setHorizontalAlignment('right').setBorder(true, true, true, true, true, true, '#cfd8dc', SOLID);
   const iv = sh.getRange(6, SC + 1, 8, 1).getValues();   // this table vs Master, in pairs
   const tol = [0.5, 0.5, 0.5, 1000];                      // the spend pair allows for EBG vs Master sync timing
   [[0, 1], [2, 3], [4, 5], [6, 7]].forEach(([a, b], idx) => {
@@ -1178,7 +1224,7 @@ function applyStyle_(sh, R, lay) {
   sh.getRange(23, SC, 1, 2).setBackground(gd === 0 ? '#c8e6c9' : '#ffcdd2');
   sh.getRange(INFO_ROWS, SC, 1, 2).setBackground(R.info[INFO_ROWS - 1][1] === 'OK' ? '#c8e6c9' : '#ffcdd2');
   sh.getRange(KEY_ROW, SC)
-    .setValue('Colour key: CRM leads in bold red = below target; Meta Spent in bold red = over Budget; Lead Achieved META: green = at/above target, orange = 50-99%, red = below 50%. Qualified Lead % = Number of Quality Leads x 100 / CRM leads. Target, Budget and Meta show once per leader-brand pair. Lead Frequency = leads of the row that were also generated for another brand (same phone number in the TAT Source Sheet).')
+    .setValue('Colour key: CRM leads in bold red = below target; Meta Spent in bold red = over Budget; Lead Achieved META: green = at/above target, orange = 50-99%, red = below 50%. Qualified Lead % = Number of Quality Leads x 100 / CRM leads. Target, Budget and Meta show once per leader-brand pair. Lead Achieved: META of a leader = the Meta-platform leads (Facebook Lead ID in the TAT Source Sheet) assigned to that leader; Meta leads no leader has are on the row "' + CFG.NO_LEADER_LABEL + '". Lead Frequency = leads of the row that were also generated for another brand (same phone number in the TAT Source Sheet).')
     .setFontStyle('italic').setFontColor('#546e7a');
 
   // Per-brand check block
@@ -1230,6 +1276,7 @@ function applyStyle_(sh, R, lay) {
 function aggregate_(pairRows, key) {
   const m = {};
   pairRows.forEach(p => {
+    if (key === 'leader' && p.noLeader) return;              // Meta leads without a leader are in the brand and total figures only
     const k = norm_(p[key]);
     const a = m[k] || (m[k] = { name: p[key], target: 0, meta: 0, crm: 0, quality: 0, spend: 0, budget: 0 });
     a.target += p.target; a.meta += p.metaLeads; a.crm += p.crm;
@@ -2254,6 +2301,7 @@ function mtmCurrentMonth_(ctx, set, mtd, tat, reg) {
   const rows = [];
   let matched = 0;
   mtd.pairRows.forEach(p => {
+    if (p.noLeader) return;                                   // Meta leads without a leader are not a Sales Leader row
     const key = norm_(p.leader) + '|' + norm_(p.brand);
     const t = tat.byKey[key] || { elig: 0, called: 0, within: 0, sumH: 0, leads: 0 };
     matched += t.leads || 0;
